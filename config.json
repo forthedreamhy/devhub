@@ -1,0 +1,20 @@
+{
+  "host": "127.0.0.1",
+  "port": 8443,
+  "http_redirect_port": 8000,
+  "bootstrap_admin": {
+    "username": "admin",
+    "name": "管理员"
+  },
+  "auth": {
+    "token_ttl_seconds": 7200
+  },
+  "tls": {
+    "certfile": "certs/localhost.pem",
+    "keyfile": "certs/localhost-key.pem"
+  },
+  "login_encryption": {
+    "private_key_file": "certs/login-private-key.pem",
+    "challenge_ttl_seconds": 120
+  }
+}
