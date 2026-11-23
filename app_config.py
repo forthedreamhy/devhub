@@ -2,6 +2,7 @@
 import json
 import re
 from pathlib import Path
+from urllib.parse import urlsplit
 
 
 def load_config(path):
@@ -13,12 +14,34 @@ def load_config(path):
     config.setdefault('host', '127.0.0.1')
     config.setdefault('port', 8443)
     config.setdefault('http_redirect_port', 8000)
+    base_url=config.setdefault('base_url','')
+    if not isinstance(base_url,str):raise ValueError('base_url must be an absolute URL or a path prefix')
+    base_url=base_url.strip().rstrip('/')
+    base_path=''
+    base_origin=''
+    if base_url:
+        if base_url.startswith('/'):
+            parsed=urlsplit(base_url)
+            if parsed.netloc or parsed.query or parsed.fragment or parsed.path.startswith('//'):
+                raise ValueError('base_url path prefix must be a path without query or fragment')
+            base_path=parsed.path.rstrip('/')
+        else:
+            parsed=urlsplit(base_url)
+            if parsed.scheme not in ('http','https') or not parsed.netloc or parsed.username or parsed.password or parsed.query or parsed.fragment:
+                raise ValueError('base_url must use http:// or https:// and must not include credentials, query, or fragment')
+            base_origin=f'{parsed.scheme}://{parsed.netloc}'
+            base_path=parsed.path.rstrip('/')
+        if base_path and (not re.fullmatch(r'(?:/[A-Za-z0-9._~-]+)*',base_path) or any(part in ('.','..') for part in base_path.split('/'))):
+            raise ValueError('base_url path prefix may contain only simple URL path segments')
+    config['base_url']=base_url
+    config['base_path']=base_path
+    config['base_origin']=base_origin
     bootstrap=config.setdefault('bootstrap_admin',{})
     if not isinstance(bootstrap,dict):raise ValueError('bootstrap_admin must be an object')
     username=bootstrap.setdefault('username','admin')
     name=bootstrap.setdefault('name','管理员')
-    if not isinstance(username,str) or not re.fullmatch(r'[A-Za-z0-9_.@-]{3,40}',username):
-        raise ValueError('bootstrap_admin.username must contain 3–40 letters, numbers, or _ . @ -')
+    if not isinstance(username,str) or not re.fullmatch(r'[A-Za-z0-9_]{3,40}',username):
+        raise ValueError('bootstrap_admin.username must contain 3–40 letters, numbers, or underscores')
     if not isinstance(name,str) or not name.strip() or len(name)>50:
         raise ValueError('bootstrap_admin.name must contain 1–50 characters')
     ttl = config.setdefault('auth', {}).setdefault('token_ttl_seconds', 7200)

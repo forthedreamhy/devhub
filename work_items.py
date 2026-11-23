@@ -33,7 +33,7 @@ def data(db,user):
     for row in db.execute('''SELECT b.id AS bug_id,b.title,b.status AS bug_status,b.due_date,p.name AS project_name,
         a.user_id,GROUP_CONCAT(DISTINCT a.role) AS assignment_roles,u.name AS user_name FROM bugs b JOIN bug_assignees a ON a.bug_id=b.id
         JOIN users u ON u.id=a.user_id JOIN projects p ON p.id=b.project_id WHERE u.deleted_at IS NULL AND (?=1 OR a.user_id=?)
-        AND ((a.role='developer' AND EXISTS(SELECT 1 FROM user_roles r WHERE r.user_id=u.id AND r.role='dev')) OR (a.role='tester' AND EXISTS(SELECT 1 FROM user_roles r WHERE r.user_id=u.id AND r.role='test')))
+        AND (a.role='tester' OR EXISTS(SELECT 1 FROM user_roles r WHERE r.user_id=u.id AND r.role='dev'))
         GROUP BY b.id,a.user_id''',(admin,uid)):
         item=dict(row);roles=row['assignment_roles'].split(',');done=row['bug_status'] in ('已关闭','已驳回') or (roles==['developer'] and row['bug_status']=='待验证')
         item.update({'key':f"bug:{row['bug_id']}:{row['user_id']}",'kind':'bug','due_at':date_deadline(row['due_date']),

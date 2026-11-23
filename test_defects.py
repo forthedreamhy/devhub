@@ -1,5 +1,6 @@
 """Project defect lifecycle and developer availability integration tests."""
 import unittest
+import defects
 import test_reporting as helpers
 import server
 
@@ -19,7 +20,7 @@ class DefectTests(unittest.TestCase):
         project=self.request(self.admin,'/projects',{'name':'缺陷项目'})[1]['id']
         module=self.request(self.admin,f'/projects/{project}/modules',{'name':'账号模块'})[1]['id']
         body={'project_id':project,'module_id':module,'title':'登录按钮异常','description':'点击登录后按钮状态异常。','severity':'严重','developers':[developer],'testers':[5]}
-        status,result=self.request(self.admin,'/bugs',body);self.assertEqual(status,200,result)
+        status,result=self.request(self.login('zhaoliu'),'/bugs',body);self.assertEqual(status,200,result)
         return project,module,result['id'],body
 
     def test_roles_assignment_and_verification_workflow(self):
@@ -42,8 +43,8 @@ class DefectTests(unittest.TestCase):
 
     def test_validation_atomicity_and_project_scoping(self):
         project,module,bug,body=self.fixture()
-        self.assertEqual(self.request(self.admin,'/bugs',{**body,'testers':[]})[0],400)
-        self.assertEqual(self.request(self.admin,'/bugs',{**body,'testers':[3]})[0],400)
+        self.assertEqual(self.request(self.admin,'/bugs',{**body,'testers':[]})[0],200)
+        self.assertEqual(self.request(self.admin,'/bugs',{**body,'title':'长'*51})[0],400)
         self.assertEqual(self.request(self.admin,'/bugs',{**body,'developers':[5]})[0],400)
         other_project=self.request(self.admin,'/projects',{'name':'另一个项目'})[1]['id']
         other_module=self.request(self.admin,f'/projects/{other_project}/modules',{'name':'模块'})[1]['id']
@@ -62,7 +63,9 @@ class DefectTests(unittest.TestCase):
         status,created=self.request(reporter,'/bugs',{**body,'title':'需求人员登记'})
         self.assertEqual(status,200)
         self.assertEqual(self.request(reporter,f"/bugs/{created['id']}",{'description':'更新复现步骤'})[0],200)
-        self.assertEqual(self.request(reporter,f"/bugs/{created['id']}",{'status':'已关闭','resolution':'不能越权关闭'})[0],403)
+        self.assertEqual(self.request(reporter,f"/bugs/{created['id']}",{'status':'已关闭','resolution':'尚未待验证'})[0],400)
+        self.assertEqual(self.request(self.login('zhangsan'),f"/bugs/{created['id']}",{'status':'待验证','resolution':'已修复'})[0],200)
+        self.assertEqual(self.request(reporter,f"/bugs/{created['id']}",{'status':'已关闭','resolution':'验证通过'})[0],200)
         self.assertEqual(self.request(reporter,f"/bugs/{created['id']}/delete",{})[0],403)
 
     def test_deletion_and_related_records(self):
@@ -79,6 +82,49 @@ class DefectTests(unittest.TestCase):
         deleted=self.request(self.admin,f'/projects/{project}/delete',{})[1]
         self.assertEqual(deleted['deleted_bugs'],1)
         self.assertEqual(self.request(self.admin,f"/bugs/{new['id']}")[0],404)
+
+    def test_creator_defaults_and_unassigned_verifiers(self):
+        project,module,bug,body=self.fixture()
+        with server.connect() as db:db.execute("UPDATE users SET role='product' WHERE id=4")
+        product=self.login('wangwu');developer=self.login('zhangsan')
+        self.assertEqual(self.request(product,f'/bugs/{bug}',{'status':'已关闭','resolution':'提前验收'})[0],403)
+        self.assertEqual(self.request(developer,f'/bugs/{bug}',{'status':'待验证','resolution':'已修复'})[0],200)
+        self.assertTrue(self.request(product,f'/bugs/{bug}')[1]['can_close'])
+        self.assertEqual(self.request(product,f'/bugs/{bug}',{'description':'越权修改'})[0],403)
+        self.assertEqual(self.request(product,f'/bugs/{bug}',{'status':'已关闭','resolution':'验证通过'})[0],200)
+        status,created=self.request(self.admin,'/bugs',{**body,'testers':[3]})
+        self.assertEqual(status,200)
+        people=self.request(self.admin,f"/bugs/{created['id']}")[1]['assignees']
+        self.assertEqual([p['id'] for p in people if p['assignment_role']=='tester'],[1])
+        self.assertEqual(self.request(developer,f"/bugs/{created['id']}",{'status':'待验证','resolution':'已修复'})[0],200)
+        self.assertEqual(self.request(self.login('zhaoliu'),f"/bugs/{created['id']}",{'status':'已关闭','resolution':'测试验收通过'})[0],200)
+
+    def test_text_limits_images_and_atomic_validation(self):
+        project,module,bug,body=self.fixture()
+        png='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII='
+        image={'name':'截图.png','data_url':png}
+        status,result=self.request(self.admin,'/bugs',{**body,'title':'题'*50,'description':'说'*300,'images':[image]})
+        self.assertEqual(status,200,result);path=f"/bugs/{result['id']}"
+        detail=self.request(self.admin,path)[1];self.assertEqual(detail['images'][0]['data_url'],png)
+        image_id=detail['images'][0]['id']
+        self.assertEqual(self.request(self.admin,path,{'images':[{'id':image_id}]})[0],200)
+        for invalid in ({'description':'说'*301},{'title':'题'*51},{'severity':'阻塞'},{'images':[image]*6},{'images':[{'data_url':'data:image/svg+xml;base64,PHN2Zy8+'}]},{'images':[{'data_url':'data:image/png;base64,YmFk'}]},{'resolution':'说'*301}):
+            self.assertEqual(self.request(self.admin,path,invalid)[0],400,invalid.keys())
+        self.assertEqual(self.request(self.admin,path)[1]['images'][0]['id'],image_id)
+        self.assertEqual(self.request(self.admin,f'/bugs/{bug}',{'images':[{'id':image_id}]})[0],400)
+        self.assertEqual(self.request(self.login('zhangsan'),path,{'images':[]})[0],403)
+        self.assertEqual(self.request(self.admin,path,{'images':[]})[0],200)
+        self.assertEqual(self.request(self.admin,path)[1]['images'],[])
+
+    def test_legacy_severity_and_verifier_migration(self):
+        project,module,bug,body=self.fixture()
+        with server.connect() as db:
+            db.execute("UPDATE bugs SET severity='阻塞' WHERE id=?",(bug,))
+            db.execute("UPDATE bug_assignees SET user_id=3 WHERE bug_id=? AND role='tester'",(bug,))
+            defects.init_schema(db)
+        detail=self.request(self.admin,f'/bugs/{bug}')[1]
+        self.assertEqual(detail['severity'],'严重')
+        self.assertEqual([p['id'] for p in detail['assignees'] if p['assignment_role']=='tester'],[5])
 
     def test_availability_date_overlap_and_work_types(self):
         with server.connect() as db:db.execute('DELETE FROM tasks')

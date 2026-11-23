@@ -2,6 +2,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 import json, sqlite3, hashlib, secrets, os, datetime
 import argparse, threading, webbrowser, re, time, ssl
+from html import escape as html_escape
 from app_config import load_config
 import reporting
 import weekly
@@ -17,6 +18,13 @@ import account_roles
 ROOT = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(ROOT, 'project.db')
 CONFIG = {'auth': {'token_ttl_seconds': 7200}}
+BASE_PATH = ''
+
+def app_path(request_target):
+    path=urlparse(request_target).path or '/'
+    if BASE_PATH and (path==BASE_PATH or path.startswith(BASE_PATH+'/')):
+        path=path[len(BASE_PATH):] or '/'
+    return path
 ROLES = {'admin': '管理员', 'project_manager': '项目经理', 'dev_manager': '研发经理', 'dev': '研发', 'product': '需求', 'test': '测试'}
 
 class DatabaseConnection(sqlite3.Connection):
@@ -51,6 +59,20 @@ def task_members(db, body, task_id=None):
     validate_assignees(db,{uid for uid,role in result})
     return result
 
+def archive_task(db, task_id, actor, deleted_at):
+    task=db.execute('''SELECT t.*,p.name AS project_name,m.name AS module_name
+        FROM tasks t LEFT JOIN projects p ON p.id=t.project_id
+        LEFT JOIN modules m ON m.id=t.module_id WHERE t.id=?''',(task_id,)).fetchone()
+    if not task:return False
+    db.execute('''INSERT INTO deleted_tasks(
+        task_id,title,description,status,start_date,end_date,progress,created_at,project_id,module_id,
+        accepted_at,accepted_by,project_name,module_name,deleted_by,deleted_by_name,deleted_by_username,deleted_at
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',(
+        task['id'],task['title'],task['description'],task['status'],task['start_date'],task['end_date'],task['progress'],task['created_at'],
+        task['project_id'],task['module_id'],task['accepted_at'],task['accepted_by'],task['project_name'],task['module_name'],
+        actor['id'],actor['name'],actor['username'],deleted_at))
+    return True
+
 def connect():
     db = sqlite3.connect(DB, factory=DatabaseConnection)
     db.row_factory = sqlite3.Row
@@ -82,7 +104,8 @@ def init_db():
         CREATE TABLE IF NOT EXISTS projects(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, description TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS modules(id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', UNIQUE(project_id,name));
         CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, username TEXT UNIQUE NOT NULL, name TEXT NOT NULL, role TEXT NOT NULL, password_hash TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY, title TEXT NOT NULL, description TEXT DEFAULT '', status TEXT NOT NULL DEFAULT '进行中', start_date TEXT NOT NULL, end_date TEXT NOT NULL, progress INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY, title TEXT NOT NULL, description TEXT DEFAULT '', status TEXT NOT NULL DEFAULT '待开始', start_date TEXT NOT NULL, end_date TEXT NOT NULL, progress INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, accepted_at TEXT, accepted_by INTEGER REFERENCES users(id));
+        CREATE TABLE IF NOT EXISTS deleted_tasks(archive_id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER NOT NULL, title TEXT NOT NULL, description TEXT DEFAULT '', status TEXT NOT NULL, start_date TEXT NOT NULL, end_date TEXT NOT NULL, progress INTEGER NOT NULL, created_at TEXT NOT NULL, project_id INTEGER, module_id INTEGER, accepted_at TEXT, accepted_by INTEGER, project_name TEXT, module_name TEXT, deleted_by INTEGER NOT NULL, deleted_by_name TEXT NOT NULL, deleted_by_username TEXT NOT NULL, deleted_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS assignments(task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE, user_id INTEGER NOT NULL REFERENCES users(id), role TEXT NOT NULL CHECK(role IN ('开发人','验收人')), PRIMARY KEY(task_id,user_id,role));
         CREATE TABLE IF NOT EXISTS updates(id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE, user_id INTEGER NOT NULL REFERENCES users(id), percent INTEGER NOT NULL, note TEXT NOT NULL, update_date TEXT NOT NULL, created_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS auth_tokens(token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
@@ -93,6 +116,10 @@ def init_db():
             d.execute('ALTER TABLE tasks ADD COLUMN project_id INTEGER REFERENCES projects(id)')
         if 'module_id' not in {row['name'] for row in d.execute('PRAGMA table_info(tasks)')}:
             d.execute('ALTER TABLE tasks ADD COLUMN module_id INTEGER REFERENCES modules(id) ON DELETE SET NULL')
+        if 'accepted_at' not in {row['name'] for row in d.execute('PRAGMA table_info(tasks)')}:
+            d.execute('ALTER TABLE tasks ADD COLUMN accepted_at TEXT')
+        if 'accepted_by' not in {row['name'] for row in d.execute('PRAGMA table_info(tasks)')}:
+            d.execute('ALTER TABLE tasks ADD COLUMN accepted_by INTEGER REFERENCES users(id)')
         if 'deleted_at' not in {row['name'] for row in d.execute('PRAGMA table_info(users)')}:
             d.execute('ALTER TABLE users ADD COLUMN deleted_at TEXT')
         d.execute("""UPDATE users SET role=CASE WHEN EXISTS(
@@ -104,7 +131,7 @@ def init_db():
         if d.execute('SELECT COUNT(*) FROM users').fetchone()[0] == 0:
             bootstrap=CONFIG.get('bootstrap_admin',{})
             username=bootstrap.get('username','admin');name=bootstrap.get('name','管理员')
-            if not isinstance(username,str) or not re.fullmatch(r'[A-Za-z0-9_.@-]{3,40}',username):
+            if not isinstance(username,str) or not re.fullmatch(r'[A-Za-z0-9_]{3,40}',username):
                 raise ValueError('bootstrap_admin.username 无效')
             if not isinstance(name,str) or not name.strip() or len(name)>50:
                 raise ValueError('bootstrap_admin.name 无效')
@@ -197,8 +224,8 @@ class Handler(BaseHTTPRequestHandler):
                     selected_roles=account_roles.parse(body,target['roles'] if target else None)
                     role=selected_roles[0]
                     password = body.get('password', '')
-                    if not re.fullmatch(r'[A-Za-z0-9_.@-]{3,40}', username):
-                        return self.send({'error':'账号需为3–40位字母、数字或 _ . @ -'},400)
+                    if not re.fullmatch(r'[A-Za-z0-9_]{3,40}', username):
+                        return self.send({'error':'账号需为3–40位字母、数字或下划线'},400)
                     if not name or len(name)>50 or role not in ROLES:
                         return self.send({'error':'请填写姓名并选择有效角色'},400)
                     if creating or password:
@@ -221,12 +248,19 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError,TypeError):
             return self.send({'error':'账号参数无效'},400)
     def do_GET(self):
-        p=urlparse(self.path).path
+        target=urlparse(self.path)
+        raw_path=target.path or '/'
+        if BASE_PATH and raw_path==BASE_PATH:
+            self.send_response(308);self.send_header('Location',BASE_PATH+'/'+(('?'+target.query) if target.query else ''));self.send_header('Content-Length','0');self.end_headers();return
+        p=app_path(self.path)
         if p in ('/','/favicon.svg','/favicon.ico','/client_credentials.js'):
             try:
                 filename={'/':'index.html','/favicon.svg':'favicon.svg','/favicon.ico':'favicon.ico','/client_credentials.js':'client_credentials.js'}[p]
                 with open(os.path.join(ROOT,filename),'rb') as page:data=page.read()
             except OSError:return self.send({'error':'文件不存在'},404)
+            if p=='/':
+                html=data.decode('utf-8').replace('__DEVHUB_BASE_PATH__',html_escape(BASE_PATH,quote=True)).replace('__DEVHUB_BASE_PATH_JSON__',json.dumps(BASE_PATH))
+                data=html.encode('utf-8')
             content_type={'/':'text/html; charset=utf-8','/favicon.svg':'image/svg+xml','/favicon.ico':'image/x-icon','/client_credentials.js':'application/javascript; charset=utf-8'}[p]
             self.send_response(200);self.send_header('Content-Type',content_type);self.send_header('Content-Length',str(len(data)));self.send_header('Cache-Control','no-store');self.end_headers();self.wfile.write(data);return
         if p=='/api/auth/public-key':
@@ -272,6 +306,10 @@ class Handler(BaseHTTPRequestHandler):
             if not account_roles.has(u,'admin'):return self.send({'error':'只有管理员可以管理账号'},403)
             with connect() as d:users=[account_roles.enrich(d,x) for x in d.execute('SELECT id,username,name,role FROM users WHERE deleted_at IS NULL ORDER BY id')]
             return self.send({'users':users,'roles':ROLES})
+        if p=='/api/deleted-tasks':
+            if not account_roles.has(u,'admin'):return self.send({'error':'只有管理员可以查看已删任务'},403)
+            with connect() as d:deleted_tasks=[dict(row) for row in d.execute('SELECT * FROM deleted_tasks ORDER BY deleted_at DESC,archive_id DESC')]
+            return self.send({'deleted_tasks':deleted_tasks})
         if p=='/api/data':
             requested=parse_qs(urlparse(self.path).query).get('task_scope',[None])[0]
             task_scope=requested or ('all' if account_roles.has(u,'admin') else 'mine')
@@ -302,6 +340,8 @@ class Handler(BaseHTTPRequestHandler):
                 tasks=[]
                 for t in rows:
                     x=dict(t);x['assignees']=[dict(a) for a in d.execute('SELECT u.id,u.name,u.username,a.role FROM assignments a JOIN users u ON u.id=a.user_id WHERE a.task_id=?',(t['id'],))]
+                    accepted_by=d.execute('SELECT name FROM users WHERE id=?',(t['accepted_by'],)).fetchone() if t['accepted_by'] else None
+                    x['accepted_by_name']=accepted_by['name'] if accepted_by else None
                     x['updates']=[dict(a) for a in d.execute('SELECT x.id,x.percent,x.note,x.update_date,x.created_at,u.name FROM updates x JOIN users u ON u.id=x.user_id WHERE x.task_id=? ORDER BY x.update_date DESC,x.id DESC',(t['id'],))]
                     latest=d.execute('SELECT created_at,note FROM updates WHERE task_id=? ORDER BY created_at DESC,id DESC LIMIT 1',(t['id'],)).fetchone()
                     x['progress_updated_at']=latest['created_at'] if latest else None
@@ -315,7 +355,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send({'user':dict(u),'users':users,'tasks':tasks,'projects':projects,'modules':modules,'managed_projects':managed_projects,'task_scope':task_scope,'todos':todos,**report_data,**weekly_data,**bug_data})
         return self.send({'error':'Not found'},404)
     def do_POST(self):
-        p=urlparse(self.path).path; b=self.body(); u=self.user()
+        p=app_path(self.path); b=self.body(); u=self.user()
         if p=='/api/login':
             try:
                 with connect() as d:credentials=credential_crypto.decrypt(d,CONFIG['login_encryption'],b)
@@ -468,6 +508,8 @@ class Handler(BaseHTTPRequestHandler):
                         if not d.execute('SELECT 1 FROM projects WHERE id=?',(project_id,)).fetchone():return err('项目不存在',404)
                         count=d.execute('SELECT COUNT(*) FROM tasks WHERE project_id=?',(project_id,)).fetchone()[0]
                         bug_count=d.execute('SELECT COUNT(*) FROM bugs WHERE project_id=?',(project_id,)).fetchone()[0]
+                        deleted_at=datetime.datetime.now().isoformat(timespec='seconds')
+                        for task_row in d.execute('SELECT id FROM tasks WHERE project_id=?',(project_id,)).fetchall():archive_task(d,task_row['id'],u,deleted_at)
                         # Task foreign keys cascade to assignments and progress records.
                         d.execute('DELETE FROM tasks WHERE project_id=?',(project_id,))
                         d.execute('DELETE FROM projects WHERE id=?',(project_id,))
@@ -501,7 +543,11 @@ class Handler(BaseHTTPRequestHandler):
                     module_id=int(b['module_id']) if b.get('module_id') else None
                     if module_id is None:return err('请选择项目下的模块；没有模块时请先在项目管理中添加')
                     if module_id and not d.execute('SELECT 1 FROM modules WHERE id=? AND project_id=?',(module_id,project_id)).fetchone():return err('模块不属于所选项目')
-                    cur=d.execute('INSERT INTO tasks(title,description,status,start_date,end_date,progress,created_at,project_id,module_id) VALUES(?,?,?,?,?,?,?,?,?)',(title,description,b.get('status','进行中'),start,end,max(0,min(100,int(b.get('progress',0)))),datetime.datetime.now().isoformat(timespec='seconds'),project_id,module_id))
+                    status=b.get('status','待开始')
+                    if status not in ('待开始','进行中','已完成'):return err('任务状态无效')
+                    progress=max(0,min(100,int(b.get('progress',0))))
+                    if progress==100:status='已完成'
+                    cur=d.execute('INSERT INTO tasks(title,description,status,start_date,end_date,progress,created_at,project_id,module_id) VALUES(?,?,?,?,?,?,?,?,?)',(title,description,status,start,end,progress,datetime.datetime.now().isoformat(timespec='seconds'),project_id,module_id))
                     for uid,role in members:d.execute('INSERT INTO assignments(task_id,user_id,role) VALUES(?,?,?)',(cur.lastrowid,uid,role))
                 return self.send({'ok':True})
             except Exception:return err('请填写有效的任务信息并至少指定一位成员')
@@ -514,13 +560,28 @@ class Handler(BaseHTTPRequestHandler):
             if not task:return err('任务不存在',404)
             if action=='delete':
                 if not admin:return err('只有管理员可以删除任务',403)
-                with connect() as d:d.execute('DELETE FROM tasks WHERE id=?',(tid,))
+                with connect() as d:
+                    d.execute('BEGIN IMMEDIATE')
+                    if not archive_task(d,tid,u,datetime.datetime.now().isoformat(timespec='seconds')):return err('任务不存在',404)
+                    d.execute('DELETE FROM tasks WHERE id=?',(tid,))
                 return self.send({'ok':True})
+            if action=='accept':
+                try:
+                    with connect() as d:
+                        d.execute('BEGIN IMMEDIATE')
+                        current=d.execute('SELECT status,accepted_at FROM tasks WHERE id=?',(tid,)).fetchone()
+                        if current['status']!='已完成':return err('任务完成后才能验收')
+                        if not d.execute("SELECT 1 FROM assignments WHERE task_id=? AND user_id=? AND role='验收人'",(tid,u['id'])).fetchone():return err('只有该任务的验收人员可以验收',403)
+                        if current['accepted_at']:return err('任务已验收',409)
+                        d.execute('UPDATE tasks SET accepted_at=?,accepted_by=? WHERE id=?',(datetime.datetime.now().isoformat(timespec='seconds'),u['id'],tid))
+                    return self.send({'ok':True})
+                except sqlite3.Error:return err('验收失败，请重试')
             if action=='updates':
                 try:
                     pct=max(0,min(100,int(b['percent'])));day=str(b.get('update_date',datetime.date.today().isoformat()));today=datetime.date.today().isoformat()
                     report_id=int(b['report_request_id']) if b.get('report_request_id') else None
                     note=str(b.get('note','')).strip()
+                    if len(note)>200:return err('进度说明不能超过200字')
                     with connect() as d:
                         d.execute('BEGIN IMMEDIATE')
                         assigned=d.execute('SELECT 1 FROM assignments WHERE task_id=? AND user_id=?',(tid,u['id'])).fetchone()
@@ -539,7 +600,8 @@ class Handler(BaseHTTPRequestHandler):
                             day=today
                         elif not admin and not (task['start_date']<=day<=min(task['end_date'],today)):return err('当前不在任务进度填写时间范围内')
                         update=d.execute('INSERT INTO updates(task_id,user_id,percent,note,update_date,created_at) VALUES(?,?,?,?,?,?)',(tid,u['id'],pct,note,day,datetime.datetime.now().isoformat(timespec='seconds')))
-                        d.execute('UPDATE tasks SET progress=?,status=? WHERE id=?',(pct,'已完成' if pct==100 else '进行中',tid))
+                        status='已完成' if pct==100 else ('进行中' if pct>0 or task['status']=='已完成' else task['status'])
+                        d.execute("UPDATE tasks SET progress=?,status=?,accepted_at=CASE WHEN ?='已完成' THEN accepted_at ELSE NULL END,accepted_by=CASE WHEN ?='已完成' THEN accepted_by ELSE NULL END WHERE id=?",(pct,status,status,status,tid))
                         if report_id:d.execute('UPDATE report_items SET submitted_update_id=?,submitted_at=? WHERE request_id=? AND task_id=? AND user_id=?',(update.lastrowid,int(time.time()),report_id,tid,u['id']))
                         for item in pending:d.execute('UPDATE report_items SET submitted_update_id=?,submitted_at=? WHERE request_id=? AND task_id=? AND user_id=?',(update.lastrowid,int(time.time()),item['request_id'],tid,u['id']))
                     return self.send({'ok':True})
@@ -558,8 +620,11 @@ class Handler(BaseHTTPRequestHandler):
                     module_id=int(module_id) if module_id else None
                     if module_id and not d.execute('SELECT 1 FROM modules WHERE id=? AND project_id=?',(module_id,project_id)).fetchone():return err('模块不属于所选项目')
                     if end<start:return err('结束日期不能早于开始日期')
-                    d.execute('UPDATE tasks SET title=?,description=?,start_date=?,end_date=?,progress=?,status=?,project_id=?,module_id=? WHERE id=?',(title,description,start,end,pct,'已完成' if pct==100 else b.get('status',task['status']),project_id,module_id,tid))
-                    if pct!=task['progress']:
+                    status=b.get('status',task['status'])
+                    if status not in ('待开始','进行中','已完成'):return err('任务状态无效')
+                    if pct==100:status='已完成'
+                    d.execute("UPDATE tasks SET title=?,description=?,start_date=?,end_date=?,progress=?,status=?,project_id=?,module_id=?,accepted_at=CASE WHEN ?='已完成' THEN accepted_at ELSE NULL END,accepted_by=CASE WHEN ?='已完成' THEN accepted_by ELSE NULL END WHERE id=?",(title,description,start,end,pct,status,project_id,module_id,status,status,tid))
+                    if pct!=task['progress'] or b.get('progress_updated'):
                         d.execute('INSERT INTO updates(task_id,user_id,percent,note,update_date,created_at) VALUES(?,?,?,?,?,?)',(tid,u['id'],pct,'管理员调整进度',datetime.date.today().isoformat(),datetime.datetime.now().isoformat(timespec='seconds')))
                     if 'developers' in b or 'reviewers' in b:
                         members=task_members(d,b,tid)
@@ -578,9 +643,9 @@ def create_tls_context(config):
 class HTTPSRedirectHandler(BaseHTTPRequestHandler):
     def log_message(self,*args):pass
     def do_GET(self):
-        path=self.path if self.path.startswith('/') and not self.path.startswith('//') else '/'
+        target=urlparse(self.path);path=app_path(self.path)
         self.send_response(302)
-        self.send_header('Location',self.server.https_origin+path)
+        self.send_header('Location',self.server.https_base_url+('/' if path=='/' else path)+(('?'+target.query) if target.query else ''))
         self.send_header('Cache-Control','no-store')
         self.send_header('Content-Length','0')
         self.end_headers()
@@ -598,6 +663,7 @@ if __name__=='__main__':
     args = parser.parse_args()
     try:
         CONFIG=load_config(args.config)
+        BASE_PATH=CONFIG['base_path']
         tls_context=create_tls_context(CONFIG)
         credential_crypto.private_key(CONFIG['login_encryption']['private_key_file'])
     except (OSError,ValueError,ssl.SSLError) as exc:
@@ -618,7 +684,8 @@ if __name__=='__main__':
         raise SystemExit('Ports are occupied. Close the old server or use --port 8100.')
     server.socket=tls_context.wrap_socket(server.socket,server_side=True)
     hostname=CONFIG['host'] if CONFIG['host'] not in ('0.0.0.0','::') else 'localhost'
-    url = 'https://' + hostname + ':' + str(server.server_port)
+    local_origin='https://' + hostname + ':' + str(server.server_port)
+    url=(CONFIG['base_origin']+BASE_PATH) if CONFIG['base_origin'] else (local_origin+BASE_PATH)
     redirect=None
     if CONFIG['http_redirect_port'] is not None:
         try:
@@ -626,7 +693,7 @@ if __name__=='__main__':
         except OSError as exc:
             server.server_close()
             raise SystemExit('Cannot bind HTTP redirect port: '+str(exc))
-        redirect.https_origin=url
+        redirect.https_base_url=url.rstrip('/')
         threading.Thread(target=redirect.serve_forever,daemon=True).start()
     print('DevHub: ' + url, flush=True)
     print('SQLite database: ' + DB, flush=True)
