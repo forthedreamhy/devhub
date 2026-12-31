@@ -28,7 +28,7 @@ pub fn data(db: &Connection, user: &AuthUser) -> rusqlite::Result<Vec<Value>> {
 
     // 1. Development tasks
     {
-        let mut stmt = db.prepare(
+        let mut stmt = db.prepare_cached(
             "SELECT t.id, t.title, t.progress, t.status, t.end_date, p.name AS project_name, \
                     a.user_id, u.name AS user_name, GROUP_CONCAT(DISTINCT a.role) AS assignment_roles \
              FROM assignments a JOIN tasks t ON t.id=a.task_id \
@@ -72,7 +72,7 @@ pub fn data(db: &Connection, user: &AuthUser) -> rusqlite::Result<Vec<Value>> {
 
     // 2. Weekly report tasks
     {
-        let mut stmt = db.prepare(
+        let mut stmt = db.prepare_cached(
             "SELECT r.id AS request_id, r.title, r.week_start, r.week_end, r.due_at, \
                     e.user_id, u.name AS user_name, e.submitted_at \
              FROM weekly_entries e JOIN weekly_requests r ON r.id=e.request_id \
@@ -111,7 +111,7 @@ pub fn data(db: &Connection, user: &AuthUser) -> rusqlite::Result<Vec<Value>> {
 
     // 3. Progress report notifications
     {
-        let mut stmt = db.prepare(
+        let mut stmt = db.prepare_cached(
             "SELECT r.id AS request_id, r.title, r.scope_name AS project_name, r.starts_at, r.due_at, \
                     i.task_id, t.title AS task_title, i.user_id, u.name AS user_name, i.submitted_at \
              FROM report_items i JOIN report_requests r ON r.id=i.request_id \
@@ -155,7 +155,7 @@ pub fn data(db: &Connection, user: &AuthUser) -> rusqlite::Result<Vec<Value>> {
 
     // 4. Bug work items
     {
-        let mut stmt = db.prepare(
+        let mut stmt = db.prepare_cached(
             "SELECT b.id AS bug_id, b.title, b.status AS bug_status, b.due_date, p.name AS project_name, \
                     a.user_id, GROUP_CONCAT(DISTINCT a.role) AS assignment_roles, u.name AS user_name \
              FROM bugs b JOIN bug_assignees a ON a.bug_id=b.id \

@@ -161,39 +161,47 @@ async fn delete_bug(
         return json_error(StatusCode::BAD_REQUEST, "缺陷参数无效");
     };
     let ip = client_ip(&extensions);
-    let Ok(conn) = state.connect() else {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "数据库连接失败");
-    };
-    if conn.execute_batch("BEGIN IMMEDIATE").is_err() {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "事务开启失败");
-    }
-    let exists: Option<i64> = conn
-        .query_row("SELECT 1 FROM bugs WHERE id=?1", params![bug_id], |r| {
-            r.get(0)
+    let res = state
+        .run_db(move |conn| -> Result<(), (StatusCode, &'static str)> {
+            conn.execute_batch("BEGIN IMMEDIATE")
+                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "事务开启失败"))?;
+            let exists: Option<i64> = conn
+                .query_row("SELECT 1 FROM bugs WHERE id=?1", params![bug_id], |r| {
+                    r.get(0)
+                })
+                .optional()
+                .unwrap_or(None);
+            if exists.is_none() {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err((StatusCode::NOT_FOUND, "缺陷不存在"));
+            }
+            if conn
+                .execute("DELETE FROM bugs WHERE id=?1", params![bug_id])
+                .is_err()
+                || conn.execute_batch("COMMIT").is_err()
+            {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err((StatusCode::INTERNAL_SERVER_ERROR, "删除缺陷失败"));
+            }
+            Ok(())
         })
-        .optional()
-        .unwrap_or(None);
-    if exists.is_none() {
-        let _ = conn.execute_batch("ROLLBACK");
-        return json_error(StatusCode::NOT_FOUND, "缺陷不存在");
+        .await;
+
+    match res {
+        Ok(Ok(())) => {
+            security::audit_log(
+                "bug_delete",
+                &user.username,
+                &format!("bug:{bug_id}"),
+                &ip,
+                true,
+                "deleted",
+            );
+            json_ok(&json!({ "ok": true }))
+        }
+        Ok(Err((status, msg))) => json_error(status, msg),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "数据库连接失败"),
     }
-    if conn
-        .execute("DELETE FROM bugs WHERE id=?1", params![bug_id])
-        .is_err()
-        || conn.execute_batch("COMMIT").is_err()
-    {
-        let _ = conn.execute_batch("ROLLBACK");
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "删除缺陷失败");
-    }
-    security::audit_log(
-        "bug_delete",
-        &user.username,
-        &format!("bug:{bug_id}"),
-        &ip,
-        true,
-        "deleted",
-    );
-    json_ok(&json!({ "ok": true }))
 }
 
 pub fn router() -> Router<AppState> {

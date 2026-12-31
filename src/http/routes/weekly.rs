@@ -63,31 +63,47 @@ async fn create_weekly_request(
         return json_error(StatusCode::FORBIDDEN, "只有管理员可以创建周报填写任务");
     }
     let body = parse_body_map(&raw_body);
-    let Ok(conn) = state.connect() else {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "数据库连接失败");
-    };
-    if conn.execute_batch("BEGIN IMMEDIATE").is_err() {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "事务开启失败");
-    }
-    match weekly::publish(&conn, &body, user.id) {
-        Ok(result) => {
-            if conn.execute_batch("COMMIT").is_err() {
-                let _ = conn.execute_batch("ROLLBACK");
-                return json_error(StatusCode::INTERNAL_SERVER_ERROR, "创建失败");
-            }
-            json_ok(&result)
-        }
-        Err(msg) => {
-            let _ = conn.execute_batch("ROLLBACK");
-            json_error(
-                StatusCode::BAD_REQUEST,
-                if msg.is_empty() {
-                    "周报参数无效"
-                } else {
-                    &msg
-                },
-            )
-        }
+    let actor_id = user.id;
+    let res = state
+        .run_db(
+            move |conn| -> Result<serde_json::Value, (StatusCode, String)> {
+                conn.execute_batch("BEGIN IMMEDIATE").map_err(|_| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "事务开启失败".to_string(),
+                    )
+                })?;
+                match weekly::publish(conn, &body, actor_id) {
+                    Ok(result) => {
+                        if conn.execute_batch("COMMIT").is_err() {
+                            let _ = conn.execute_batch("ROLLBACK");
+                            return Err((
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "创建失败".to_string(),
+                            ));
+                        }
+                        Ok(result)
+                    }
+                    Err(msg) => {
+                        let _ = conn.execute_batch("ROLLBACK");
+                        Err((
+                            StatusCode::BAD_REQUEST,
+                            if msg.is_empty() {
+                                "周报参数无效".to_string()
+                            } else {
+                                msg
+                            },
+                        ))
+                    }
+                }
+            },
+        )
+        .await;
+
+    match res {
+        Ok(Ok(result)) => json_ok(&result),
+        Ok(Err((status, msg))) => json_error(status, msg),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "数据库连接失败"),
     }
 }
 
@@ -105,13 +121,15 @@ async fn submit_weekly(
         return json_error(StatusCode::FORBIDDEN, "该周报任务未分配给你");
     };
     let body = parse_body_map(&raw_body);
-    let Ok(conn) = state.connect() else {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "数据库连接失败");
-    };
-    match weekly::submit(&conn, request_id, user.id, &body) {
-        Ok(Some(res)) => json_ok(&res),
-        Ok(None) => json_error(StatusCode::FORBIDDEN, "该周报任务未分配给你"),
-        Err(msg) => json_error(StatusCode::BAD_REQUEST, msg),
+    let uid = user.id;
+    match state
+        .run_db(move |conn| weekly::submit(conn, request_id, uid, &body))
+        .await
+    {
+        Ok(Ok(Some(res))) => json_ok(&res),
+        Ok(Ok(None)) => json_error(StatusCode::FORBIDDEN, "该周报任务未分配给你"),
+        Ok(Err(msg)) => json_error(StatusCode::BAD_REQUEST, msg),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "数据库连接失败"),
     }
 }
 
@@ -127,19 +145,20 @@ async fn mark_weekly_read(
     let Ok(request_id) = id_str.parse::<i64>() else {
         return json_error(StatusCode::FORBIDDEN, "该周报任务未分配给你");
     };
-    let Ok(conn) = state.connect() else {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "数据库连接失败");
-    };
-    let changed = conn
-        .execute(
-            "UPDATE weekly_entries SET read_at=COALESCE(read_at,?1) WHERE request_id=?2 AND user_id=?3",
-            params![unix_now(), request_id, user.id],
-        )
-        .unwrap_or(0);
-    if changed > 0 {
-        json_ok(&json!({ "ok": true }))
-    } else {
-        json_error(StatusCode::FORBIDDEN, "该周报任务未分配给你")
+    let uid = user.id;
+    match state
+        .run_db(move |conn| {
+            conn.execute(
+                "UPDATE weekly_entries SET read_at=COALESCE(read_at,?1) WHERE request_id=?2 AND user_id=?3",
+                params![unix_now(), request_id, uid],
+            )
+            .unwrap_or(0)
+        })
+        .await
+    {
+        Ok(changed) if changed > 0 => json_ok(&json!({ "ok": true })),
+        Ok(_) => json_error(StatusCode::FORBIDDEN, "该周报任务未分配给你"),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "数据库连接失败"),
     }
 }
 

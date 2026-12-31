@@ -173,6 +173,16 @@ pub fn require_user(
     Ok(user)
 }
 
+async fn healthz(State(state): State<AppState>) -> Response {
+    match state
+        .run_db(|conn| conn.query_row("SELECT 1", [], |r| r.get::<_, i64>(0)))
+        .await
+    {
+        Ok(Ok(1)) => json_ok(&json!({ "status": "ok" })),
+        _ => json_error(StatusCode::SERVICE_UNAVAILABLE, "database unavailable"),
+    }
+}
+
 async fn fallback_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
     match require_user(&state, &headers, false) {
         Ok(_) => json_error(StatusCode::NOT_FOUND, "Not found"),
@@ -186,6 +196,7 @@ pub fn router(state: AppState) -> Router {
     let base_path = state.config.base_path.clone();
 
     let inner = Router::new()
+        .route("/healthz", axum::routing::get(healthz))
         .merge(static_files::router())
         .merge(routes::router())
         .fallback(fallback_handler);

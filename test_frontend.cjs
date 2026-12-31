@@ -509,4 +509,80 @@ console.log('PASS: dropdown multiselect/search, X-only modal dismissal, weekly d
   assert.equal(vm.runInContext("readDraft('weekly.88')",context),null);
   assert.equal(vm.runInContext("readDraft('bug.new')",context),null);
   console.log('PASS: Wave 2 UX (password visibility toggle, draft auto-save/clear, sliding token refresh, lightweight /api/notifications polling, and / search shortcut).');
+
+  // Wave 3 UX: live password checklist, char counters, clear-draft buttons, Ctrl+Enter submit, refresh button, modal focus restore
+  vm.runInContext("state.user={id:1,name:'管理员',role:'admin',roles:['admin']};state.users=[state.user];changeOwnPassword()",context);
+  assert(get('modalbody').innerHTML.includes('id="changePwChecklist"'));
+  assert(get('changePwChecklist').innerHTML.includes('○ 8–64位且不含空格'));
+  vm.runInContext("renderPasswordStrength('Strong123!','changePwChecklist')",context);
+  assert(get('changePwChecklist').innerHTML.includes('✓ 8–64位且不含空格'));
+  assert(get('changePwChecklist').innerHTML.includes('✓ 包含字母与数字'));
+  assert(get('changePwChecklist').innerHTML.includes('✓ 包含特殊字符'));
+  vm.runInContext("editUser(1)",context);
+  assert(get('modalbody').innerHTML.includes('id="accountPwChecklist"'));
+
+  // Live character counters (normal -> near -> limit)
+  get('progressNoteInput').value='a'.repeat(10);
+  vm.runInContext("updateCharCounter('progressNoteInput','progressNoteCounter',200)",context);
+  assert.equal(get('progressNoteCounter').textContent,'10 / 200');
+  assert(!get('progressNoteCounter').classList.values.has('near'));
+  get('progressNoteInput').value='a'.repeat(175);
+  vm.runInContext("updateCharCounter('progressNoteInput','progressNoteCounter',200)",context);
+  assert.equal(get('progressNoteCounter').textContent,'175 / 200');
+  assert(get('progressNoteCounter').classList.values.has('near'));
+  get('progressNoteInput').value='a'.repeat(200);
+  vm.runInContext("updateCharCounter('progressNoteInput','progressNoteCounter',200)",context);
+  assert.equal(get('progressNoteCounter').textContent,'200 / 200');
+  assert(get('progressNoteCounter').classList.values.has('limit'));
+
+  // One-click clear-draft button in weekly report & new bug modals
+  vm.runInContext("state.weekly_notifications=[{id:89,title:'第11周周报',due_at:Math.floor(Date.now()/1000)+3600,content:'原始周报'}];saveDraft('weekly.89','未提交草稿内容');",context);
+  context.fetch=async()=>({ok:true,json:async()=>({ok:true})});
+  vm.runInContext('load=async()=>{}',context);
+  await vm.runInContext('fillWeekly(89)',context);
+  assert(get('modalbody').innerHTML.includes('id="clearWeeklyDraft"'));
+  assert(get('modalbody').innerHTML.includes('id="weeklyContentCounter"'));
+  get('weeklyContent').value='未提交草稿内容';
+  vm.runInContext("$('clearWeeklyDraft').onclick()",context);
+  assert.equal(vm.runInContext("readDraft('weekly.89')",context),null);
+  assert.equal(get('weeklyContent').value,'原始周报');
+  assert.equal(get('toast').textContent,'草稿已清空');
+
+  vm.runInContext("saveDraft('bug.new', JSON.stringify({title:'草稿标题',description:'草稿说明'}));state.bug_projects=[{id:1,name:'项目甲'}];state.bug_modules=[];state.bug_users=[{id:2,name:'张三',role:'dev'}];openBugForm(null,false);",context);
+  assert(get('modalbody').innerHTML.includes('id="clearBugDraft"'));
+  assert(get('modalbody').innerHTML.includes('id="bugDescriptionCounter"'));
+  get('bugTitleInput').value='草稿标题';get('bugDescription').value='草稿说明';
+  vm.runInContext("$('clearBugDraft').onclick()",context);
+  assert.equal(vm.runInContext("readDraft('bug.new')",context),null);
+  assert.equal(get('bugTitleInput').value,'');
+  assert.equal(get('bugDescription').value,'');
+  assert.equal(get('bugDescriptionCounter').textContent,'0 / 300');
+
+  // Ctrl+Enter / Cmd+Enter submits open modal form
+  let shortcutSubmitted=false;
+  vm.runInContext("openModal('快捷键测试','<input id=\"scInput\">');$('taskForm').onsubmit=e=>{e.preventDefault();shortcutSubmitted=true};",context);
+  context.shortcutSubmitted=false;
+  vm.runInContext("$('taskForm').onsubmit=e=>{e.preventDefault();shortcutSubmitted=true};",context);
+  for(const handler of documentHandlers.get('keydown')||[])handler({key:'Enter',ctrlKey:true,preventDefault(){}});
+  assert.equal(context.shortcutSubmitted,true);
+
+  // In-app workspace refresh button reloads data and notifies user
+  let workspaceLoaded=false;
+  context.markWorkspaceLoaded=()=>{workspaceLoaded=true};
+  vm.runInContext("load=async()=>{markWorkspaceLoaded()};workspaceRefreshing=false;",context);
+  await vm.runInContext("$('refreshWorkspace').onclick()",context);
+  assert.equal(workspaceLoaded,true);
+  assert.equal(get('toast').textContent,'数据已刷新');
+  assert.equal(get('refreshWorkspace').disabled,false);
+
+  // Accessible modal focus save/restore on openModal / closeModal
+  let triggerRestored=false;
+  const triggerBtn=Object.assign(element(),{isConnected:true,focus(){triggerRestored=true}});
+  context.document.activeElement=triggerBtn;
+  vm.runInContext("$('modal').style.display='none';openModal('焦点测试','<input id=\"focusInput\">');",context);
+  assert.equal(get('modal').style.display,'grid');
+  vm.runInContext("closeModal()",context);
+  assert.equal(get('modal').style.display,'none');
+  assert.equal(triggerRestored,true);
+  console.log('PASS: Wave 3 UX (live password checklist, char counters, clear-draft buttons, Ctrl+Enter submit, workspace refresh button, and modal focus restore).');
 })().catch(error=>{console.error(error);process.exitCode=1});

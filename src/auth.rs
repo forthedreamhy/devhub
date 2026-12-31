@@ -11,6 +11,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 
 use crate::roles;
 
@@ -60,12 +61,12 @@ pub fn password_hash(password: &str) -> String {
 pub fn password_hash_with_salt(password: &str, salt: &[u8]) -> String {
     let params =
         scrypt::Params::new(SCRYPT_LOG_N, SCRYPT_R, SCRYPT_P, SCRYPT_DKLEN).expect("scrypt params");
-    let mut digest = [0u8; SCRYPT_DKLEN];
-    scrypt::scrypt(password.as_bytes(), salt, &params, &mut digest).expect("scrypt derivation");
+    let mut digest = Zeroizing::new([0u8; SCRYPT_DKLEN]);
+    scrypt::scrypt(password.as_bytes(), salt, &params, digest.as_mut()).expect("scrypt derivation");
     format!(
         "scrypt${SCRYPT_N}${SCRYPT_R}${SCRYPT_P}${}${}",
         hex::encode(salt),
-        hex::encode(digest)
+        hex::encode(digest.as_ref())
     )
 }
 
@@ -101,7 +102,7 @@ pub fn password_matches(password: &str, saved: &str) -> bool {
     let Ok(salt) = hex::decode(salt_hex) else {
         return false;
     };
-    let Ok(expected) = hex::decode(digest_hex) else {
+    let Ok(expected) = hex::decode(digest_hex).map(Zeroizing::new) else {
         return false;
     };
     if expected.is_empty() {
@@ -111,7 +112,7 @@ pub fn password_matches(password: &str, saved: &str) -> bool {
     let Ok(params) = scrypt::Params::new(SCRYPT_LOG_N, SCRYPT_R, p, expected.len()) else {
         return false;
     };
-    let mut actual = vec![0u8; expected.len()];
+    let mut actual = Zeroizing::new(vec![0u8; expected.len()]);
     if scrypt::scrypt(password.as_bytes(), &salt, &params, &mut actual).is_err() {
         return false;
     }
@@ -120,9 +121,9 @@ pub fn password_matches(password: &str, saved: &str) -> bool {
 
 /// Generate a random 32-byte URL-safe Bearer token (matches Python `secrets.token_urlsafe(32)`).
 pub fn generate_token() -> String {
-    let mut bytes = [0u8; 32];
-    OsRng.fill_bytes(&mut bytes);
-    URL_SAFE_NO_PAD.encode(bytes)
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(bytes.as_mut());
+    URL_SAFE_NO_PAD.encode(bytes.as_ref())
 }
 
 /// SHA-256 hex digest used as primary key in `auth_tokens`.
@@ -151,14 +152,15 @@ pub fn extract_bearer(header_value: Option<&str>) -> Option<String> {
 pub fn authenticate(db: &Connection, token: &str) -> rusqlite::Result<Option<AuthUser>> {
     let digest = token_hash(token);
     let now = unix_now();
-    let row: Option<(i64, String, String, String, i64)> = db
-        .query_row(
-            "SELECT u.id, u.username, u.name, u.role, u.must_change_password \
-             FROM users u JOIN auth_tokens t ON t.user_id = u.id \
-             WHERE t.token_hash = ?1 AND t.expires_at > ?2 AND u.deleted_at IS NULL",
-            params![digest, now],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )
+    let mut stmt = db.prepare_cached(
+        "SELECT u.id, u.username, u.name, u.role, u.must_change_password \
+         FROM users u JOIN auth_tokens t ON t.user_id = u.id \
+         WHERE t.token_hash = ?1 AND t.expires_at > ?2 AND u.deleted_at IS NULL",
+    )?;
+    let row: Option<(i64, String, String, String, i64)> = stmt
+        .query_row(params![digest, now], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
         .optional()?;
 
     let Some((id, username, name, role, must_change)) = row else {

@@ -18,6 +18,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::Sha256;
+use zeroize::Zeroizing;
 
 use crate::auth::unix_now;
 
@@ -72,12 +73,12 @@ pub fn generate_key(path: &Path) -> Result<(), String> {
 
 /// Load a PKCS#8 PEM RSA private key and verify it is at least 2048 bits.
 pub fn load_private_key(path: &Path) -> Result<RsaPrivateKey, String> {
-    let pem = fs::read_to_string(path).map_err(|e| {
+    let pem = Zeroizing::new(fs::read_to_string(path).map_err(|e| {
         format!(
             "Cannot read login encryption private key {}: {e}",
             path.display()
         )
-    })?;
+    })?);
     let key = RsaPrivateKey::from_pkcs8_pem(&pem)
         .map_err(|e| format!("Invalid PKCS#8 RSA private key {}: {e}", path.display()))?;
     if key.size() * 8 < 2048 {
@@ -86,6 +87,15 @@ pub fn load_private_key(path: &Path) -> Result<RsaPrivateKey, String> {
         );
     }
     Ok(key)
+}
+
+/// Pre-compute the Base64-encoded SPKI DER public key for a loaded RSA private key.
+pub fn spki_public_key_b64(private_key: &RsaPrivateKey) -> Result<String, String> {
+    let spki = private_key
+        .to_public_key()
+        .to_public_key_der()
+        .map_err(|e| format!("Failed to encode SPKI public key: {e}"))?;
+    Ok(STANDARD.encode(spki.as_bytes()))
 }
 
 pub const CHALLENGE_LIMIT_ERR: &str = "CHALLENGE_LIMIT_EXCEEDED";
@@ -103,6 +113,22 @@ pub fn create_challenge(
 pub fn create_challenge_bounded(
     db: &Connection,
     private_key: &RsaPrivateKey,
+    challenge_ttl_seconds: i64,
+    max_active_challenges: i64,
+) -> Result<ChallengeResponse, String> {
+    let public_key_b64 = spki_public_key_b64(private_key)?;
+    create_challenge_with_spki(
+        db,
+        &public_key_b64,
+        challenge_ttl_seconds,
+        max_active_challenges,
+    )
+}
+
+/// Issue a one-use challenge reusing a pre-encoded SPKI Base64 public key (zero RSA/DER work per call).
+pub fn create_challenge_with_spki(
+    db: &Connection,
+    public_key_b64: &str,
     challenge_ttl_seconds: i64,
     max_active_challenges: i64,
 ) -> Result<ChallengeResponse, String> {
@@ -132,14 +158,9 @@ pub fn create_challenge_bounded(
     )
     .map_err(|e| e.to_string())?;
 
-    let spki = private_key
-        .to_public_key()
-        .to_public_key_der()
-        .map_err(|e| format!("Failed to encode SPKI public key: {e}"))?;
-
     Ok(ChallengeResponse {
         challenge_id,
-        public_key: STANDARD.encode(spki.as_bytes()),
+        public_key: public_key_b64.to_string(),
         expires_in: challenge_ttl_seconds,
         algorithm: "RSA-OAEP-256+A256GCM".to_string(),
     })
@@ -219,9 +240,11 @@ pub fn decrypt_envelope(
     }
 
     let padding = Oaep::new::<Sha256>();
-    let aes_key = private_key
-        .decrypt(padding, &wrapped)
-        .map_err(|_| "登录密文校验失败，请重试".to_string())?;
+    let aes_key = Zeroizing::new(
+        private_key
+            .decrypt(padding, &wrapped)
+            .map_err(|_| "登录密文校验失败，请重试".to_string())?,
+    );
     if aes_key.len() != 32 {
         return Err("登录密文校验失败，请重试".to_string());
     }
@@ -229,17 +252,23 @@ pub fn decrypt_envelope(
     let cipher =
         Aes256Gcm::new_from_slice(&aes_key).map_err(|_| "登录密文校验失败，请重试".to_string())?;
     let nonce = Nonce::from_slice(&iv);
-    let plaintext = cipher
-        .decrypt(
-            nonce,
-            Payload {
-                msg: &ciphertext,
-                aad: challenge_id.as_bytes(),
-            },
-        )
-        .map_err(|_| "登录密文校验失败，请重试".to_string())?;
+    let plaintext = Zeroizing::new(
+        cipher
+            .decrypt(
+                nonce,
+                Payload {
+                    msg: &ciphertext,
+                    aad: challenge_id.as_bytes(),
+                },
+            )
+            .map_err(|_| "登录密文校验失败，请重试".to_string())?,
+    );
 
-    let text = String::from_utf8(plaintext).map_err(|_| "登录密文校验失败，请重试".to_string())?;
+    let text = Zeroizing::new(
+        std::str::from_utf8(&plaintext)
+            .map_err(|_| "登录密文校验失败，请重试".to_string())?
+            .to_string(),
+    );
     let parsed: Value =
         serde_json::from_str(&text).map_err(|_| "登录密文校验失败，请重试".to_string())?;
     parsed
@@ -252,9 +281,9 @@ pub fn decrypt_envelope(
 pub fn encrypt_for_test(challenge: &ChallengeResponse, payload: &Value) -> Result<Value, String> {
     use rsa::pkcs8::DecodePublicKey;
 
-    let mut aes_key = [0u8; 32];
+    let mut aes_key = Zeroizing::new([0u8; 32]);
     let mut iv = [0u8; 12];
-    OsRng.fill_bytes(&mut aes_key);
+    OsRng.fill_bytes(aes_key.as_mut());
     OsRng.fill_bytes(&mut iv);
 
     let spki_der = STANDARD
@@ -264,11 +293,11 @@ pub fn encrypt_for_test(challenge: &ChallengeResponse, payload: &Value) -> Resul
         .map_err(|e| format!("invalid SPKI DER public key: {e}"))?;
 
     let wrapped = pub_key
-        .encrypt(&mut OsRng, Oaep::new::<Sha256>(), &aes_key)
+        .encrypt(&mut OsRng, Oaep::new::<Sha256>(), aes_key.as_ref())
         .map_err(|e| format!("RSA-OAEP encrypt failed: {e}"))?;
 
-    let cipher = Aes256Gcm::new_from_slice(&aes_key).map_err(|e| e.to_string())?;
-    let json_bytes = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
+    let cipher = Aes256Gcm::new_from_slice(aes_key.as_ref()).map_err(|e| e.to_string())?;
+    let json_bytes = Zeroizing::new(serde_json::to_vec(payload).map_err(|e| e.to_string())?);
     let ciphertext = cipher
         .encrypt(
             Nonce::from_slice(&iv),

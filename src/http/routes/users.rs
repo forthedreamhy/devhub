@@ -10,6 +10,7 @@ use axum::routing::{get, post};
 use axum::Router;
 use rusqlite::{params, ErrorCode, OptionalExtension};
 use serde_json::{json, Map, Value};
+use zeroize::Zeroizing;
 
 use crate::config::username_regex;
 use crate::http::{bearer_token, client_ip, json_error, json_ok, parse_body_map, require_user};
@@ -99,12 +100,12 @@ async fn manage_user(
     }
     let ip = client_ip(&extensions);
 
-    let mut body = parse_body_map(&raw_body);
+    let body = parse_body_map(&raw_body);
     if is_truthy_plaintext_password(&body) {
         return json_error(StatusCode::BAD_REQUEST, "账号密码必须使用加密报文提交");
     }
 
-    let mut decrypted_password = String::new();
+    let mut decrypted_password = Zeroizing::new(String::new());
     if let Some(encrypted) = body.get("encrypted_password").cloned() {
         let _permit = match state.security.crypto_semaphore.acquire().await {
             Ok(p) => p,
@@ -119,14 +120,12 @@ async fn manage_user(
         .await;
         match decrypt_res {
             Ok(Ok(creds)) => {
-                decrypted_password = creds
-                    .get("password")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                body.insert(
-                    "password".to_string(),
-                    Value::String(decrypted_password.clone()),
+                decrypted_password = Zeroizing::new(
+                    creds
+                        .get("password")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
                 );
             }
             Ok(Err(msg)) if msg == "数据库连接失败" => {
@@ -145,6 +144,7 @@ async fn manage_user(
             Err(_) => return json_error(StatusCode::BAD_REQUEST, "账号参数无效"),
         },
     };
+    let password_reset = !creating && !deleting && !decrypted_password.is_empty();
 
     // Pre-compute scrypt password hash off the async executor when creating or resetting password.
     let precomputed_hash: Option<String> =
@@ -164,196 +164,231 @@ async fn manage_user(
         } else {
             None
         };
+    drop(decrypted_password);
 
-    let Ok(conn) = state.connect() else {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "数据库连接失败");
-    };
-    if conn.execute_batch("BEGIN IMMEDIATE").is_err() {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "事务开启失败");
-    }
-
-    let tx_result: Result<(i64, String), (StatusCode, String)> = (|| {
-        // Re-check actor still exists and holds admin role inside transaction.
-        let current_exists: Option<i64> = conn
-            .query_row(
-                "SELECT id FROM users WHERE id=?1 AND deleted_at IS NULL",
-                params![actor.id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "数据库错误".to_string()))?;
-        let current_roles = match current_exists {
-            Some(uid) => roles::roles(&conn, uid)
-                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "数据库错误".to_string()))?,
-            None => Vec::new(),
-        };
-        if !roles::has(&current_roles, "admin") {
-            return Err((StatusCode::FORBIDDEN, "只有管理员可以管理账号".to_string()));
-        }
-
-        let target: Option<(i64, String, String, Vec<String>)> = if let Some(tid) = parsed_target_id
-        {
-            let row: Option<(i64, String, String)> = conn
-                .query_row(
-                    "SELECT id, username, name FROM users WHERE id=?1 AND deleted_at IS NULL",
-                    params![tid],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()
-                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "数据库错误".to_string()))?;
-            match row {
-                Some((id, uname, name)) => {
-                    let t_roles = roles::roles(&conn, id).map_err(|_| {
-                        (StatusCode::INTERNAL_SERVER_ERROR, "数据库错误".to_string())
-                    })?;
-                    Some((id, uname, name, t_roles))
-                }
-                None => return Err((StatusCode::NOT_FOUND, "账号不存在".to_string())),
-            }
-        } else {
-            None
-        };
-
-        if deleting {
-            let (tid, uname, _, t_roles) = target.expect("target checked above");
-            if tid == actor.id {
-                return Err((StatusCode::BAD_REQUEST, "不能删除当前登录账号".to_string()));
-            }
-            if roles::has(&t_roles, "admin") {
-                let admin_count: i64 = conn
-                    .query_row(
-                        "SELECT COUNT(*) FROM users WHERE deleted_at IS NULL \
-                         AND EXISTS(SELECT 1 FROM user_roles r WHERE r.user_id=users.id AND r.role='admin')",
-                        [],
-                        |r| r.get(0),
-                    )
-                    .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "数据库错误".to_string()))?;
-                if admin_count <= 1 {
-                    return Err((
-                        StatusCode::BAD_REQUEST,
-                        "至少需要保留一个管理员账号".to_string(),
-                    ));
-                }
-            }
-            conn.execute(
-                "UPDATE users SET deleted_at=?1 WHERE id=?2",
-                params![db::local_now_iso(), tid],
-            )
-            .map_err(|_| {
+    let actor_id = actor.id;
+    let keep_token = bearer_token(&headers);
+    let db_res = state
+        .run_db(move |conn| -> Result<(i64, String), (StatusCode, String)> {
+            conn.execute_batch("BEGIN IMMEDIATE").map_err(|_| {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    "删除账号失败".to_string(),
+                    "事务开启失败".to_string(),
                 )
             })?;
-            conn.execute("DELETE FROM assignments WHERE user_id=?1", params![tid])
-                .map_err(|_| {
+
+            let tx_result: Result<(i64, String), (StatusCode, String)> = (|| {
+                // Re-check actor still exists and holds admin role inside transaction.
+                let current_exists: Option<i64> = conn
+                    .query_row(
+                        "SELECT id FROM users WHERE id=?1 AND deleted_at IS NULL",
+                        params![actor_id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "数据库错误".to_string()))?;
+                let current_roles = match current_exists {
+                    Some(uid) => roles::roles(conn, uid).map_err(|_| {
+                        (StatusCode::INTERNAL_SERVER_ERROR, "数据库错误".to_string())
+                    })?,
+                    None => Vec::new(),
+                };
+                if !roles::has(&current_roles, "admin") {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        "只有管理员可以管理账号".to_string(),
+                    ));
+                }
+
+                let target: Option<(i64, String, String, Vec<String>)> =
+                    if let Some(tid) = parsed_target_id {
+                        let row: Option<(i64, String, String)> = conn
+                            .query_row(
+                                "SELECT id, username, name FROM users WHERE id=?1 AND deleted_at IS NULL",
+                                params![tid],
+                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                            )
+                            .optional()
+                            .map_err(|_| {
+                                (StatusCode::INTERNAL_SERVER_ERROR, "数据库错误".to_string())
+                            })?;
+                        match row {
+                            Some((id, uname, name)) => {
+                                let t_roles = roles::roles(conn, id).map_err(|_| {
+                                    (StatusCode::INTERNAL_SERVER_ERROR, "数据库错误".to_string())
+                                })?;
+                                Some((id, uname, name, t_roles))
+                            }
+                            None => {
+                                return Err((StatusCode::NOT_FOUND, "账号不存在".to_string()))
+                            }
+                        }
+                    } else {
+                        None
+                    };
+
+                if deleting {
+                    let (tid, uname, _, t_roles) = target.expect("target checked above");
+                    if tid == actor_id {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            "不能删除当前登录账号".to_string(),
+                        ));
+                    }
+                    if roles::has(&t_roles, "admin") {
+                        let admin_count: i64 = conn
+                            .query_row(
+                                "SELECT COUNT(*) FROM users WHERE deleted_at IS NULL \
+                                 AND EXISTS(SELECT 1 FROM user_roles r WHERE r.user_id=users.id AND r.role='admin')",
+                                [],
+                                |r| r.get(0),
+                            )
+                            .map_err(|_| {
+                                (StatusCode::INTERNAL_SERVER_ERROR, "数据库错误".to_string())
+                            })?;
+                        if admin_count <= 1 {
+                            return Err((
+                                StatusCode::BAD_REQUEST,
+                                "至少需要保留一个管理员账号".to_string(),
+                            ));
+                        }
+                    }
+                    conn.execute(
+                        "UPDATE users SET deleted_at=?1 WHERE id=?2",
+                        params![db::local_now_iso(), tid],
+                    )
+                    .map_err(|_| {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "删除账号失败".to_string(),
+                        )
+                    })?;
+                    conn.execute("DELETE FROM assignments WHERE user_id=?1", params![tid])
+                        .map_err(|_| {
+                            (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "删除任务分工失败".to_string(),
+                            )
+                        })?;
+                    conn.execute("DELETE FROM bug_assignees WHERE user_id=?1", params![tid])
+                        .map_err(|_| {
+                            (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "删除缺陷分工失败".to_string(),
+                            )
+                        })?;
+                    let _ = auth::revoke_sessions(conn, tid, None);
+                    return Ok((tid, uname));
+                }
+
+                let default_username = target.as_ref().map(|t| t.1.as_str()).unwrap_or("");
+                let default_name = target.as_ref().map(|t| t.2.as_str()).unwrap_or("");
+                let username = value_to_string(body.get("username"), default_username)
+                    .trim()
+                    .to_string();
+                let name = value_to_string(body.get("name"), default_name)
+                    .trim()
+                    .to_string();
+                let selected_roles = roles::parse(&body, target.as_ref().map(|t| t.3.as_slice()))
+                    .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+                let primary_role = selected_roles[0].clone();
+
+                if !username_regex().is_match(&username) {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        "账号需为3–40位字母、数字或下划线".to_string(),
+                    ));
+                }
+                if name.is_empty()
+                    || name.chars().count() > 50
+                    || !roles::ORDER.contains(&primary_role.as_str())
+                {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        "请填写姓名并选择有效角色".to_string(),
+                    ));
+                }
+                if !creating
+                    && parsed_target_id == Some(actor_id)
+                    && !roles::has(&selected_roles, "admin")
+                {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        "不能取消当前登录账号的管理员角色".to_string(),
+                    ));
+                }
+
+                let saved_id = if creating {
+                    let pw_hash = precomputed_hash
+                        .as_deref()
+                        .ok_or_else(|| (StatusCode::BAD_REQUEST, "请填写有效密码".to_string()))?;
+                    conn.execute(
+                        "INSERT INTO users(username,name,role,password_hash) VALUES(?1,?2,?3,?4)",
+                        params![username, name, primary_role, pw_hash],
+                    )
+                    .map_err(map_user_sql_err)?;
+                    conn.last_insert_rowid()
+                } else {
+                    let tid = parsed_target_id.expect("edit target id");
+                    conn.execute(
+                        "UPDATE users SET username=?1, name=?2, role=?3 WHERE id=?4",
+                        params![username, name, primary_role, tid],
+                    )
+                    .map_err(map_user_sql_err)?;
+                    if let Some(pw_hash) = precomputed_hash.as_deref() {
+                        conn.execute(
+                            "UPDATE users SET password_hash=?1 WHERE id=?2",
+                            params![pw_hash, tid],
+                        )
+                        .map_err(map_user_sql_err)?;
+                    }
+                    tid
+                };
+
+                roles::save(conn, saved_id, &selected_roles).map_err(|_| {
                     (
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        "删除任务分工失败".to_string(),
+                        "保存角色失败".to_string(),
                     )
                 })?;
-            conn.execute("DELETE FROM bug_assignees WHERE user_id=?1", params![tid])
-                .map_err(|_| {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "删除缺陷分工失败".to_string(),
-                    )
-                })?;
-            return Ok((tid, uname));
-        }
 
-        let default_username = target.as_ref().map(|t| t.1.as_str()).unwrap_or("");
-        let default_name = target.as_ref().map(|t| t.2.as_str()).unwrap_or("");
-        let username = value_to_string(body.get("username"), default_username)
-            .trim()
-            .to_string();
-        let name = value_to_string(body.get("name"), default_name)
-            .trim()
-            .to_string();
-        let selected_roles = roles::parse(&body, target.as_ref().map(|t| t.3.as_slice()))
-            .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
-        let primary_role = selected_roles[0].clone();
+                if password_reset {
+                    let keep = if saved_id == actor_id {
+                        keep_token.as_deref()
+                    } else {
+                        None
+                    };
+                    let _ = auth::revoke_sessions(conn, saved_id, keep);
+                }
+                Ok((saved_id, username))
+            })();
 
-        if !username_regex().is_match(&username) {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "账号需为3–40位字母、数字或下划线".to_string(),
-            ));
-        }
-        if name.is_empty()
-            || name.chars().count() > 50
-            || !roles::ORDER.contains(&primary_role.as_str())
-        {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "请填写姓名并选择有效角色".to_string(),
-            ));
-        }
-        if !creating && parsed_target_id == Some(actor.id) && !roles::has(&selected_roles, "admin")
-        {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "不能取消当前登录账号的管理员角色".to_string(),
-            ));
-        }
-
-        let saved_id = if creating {
-            let pw_hash = precomputed_hash
-                .as_deref()
-                .ok_or_else(|| (StatusCode::BAD_REQUEST, "请填写有效密码".to_string()))?;
-            conn.execute(
-                "INSERT INTO users(username,name,role,password_hash) VALUES(?1,?2,?3,?4)",
-                params![username, name, primary_role, pw_hash],
-            )
-            .map_err(map_user_sql_err)?;
-            conn.last_insert_rowid()
-        } else {
-            let tid = parsed_target_id.expect("edit target id");
-            conn.execute(
-                "UPDATE users SET username=?1, name=?2, role=?3 WHERE id=?4",
-                params![username, name, primary_role, tid],
-            )
-            .map_err(map_user_sql_err)?;
-            if let Some(pw_hash) = precomputed_hash.as_deref() {
-                conn.execute(
-                    "UPDATE users SET password_hash=?1 WHERE id=?2",
-                    params![pw_hash, tid],
-                )
-                .map_err(map_user_sql_err)?;
+            match tx_result {
+                Ok(res) => {
+                    if conn.execute_batch("COMMIT").is_err() {
+                        let _ = conn.execute_batch("ROLLBACK");
+                        return Err((
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "提交失败".to_string(),
+                        ));
+                    }
+                    Ok(res)
+                }
+                Err(err) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    Err(err)
+                }
             }
-            tid
-        };
+        })
+        .await;
 
-        roles::save(&conn, saved_id, &selected_roles).map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "保存角色失败".to_string(),
-            )
-        })?;
-        Ok((saved_id, username))
-    })();
-
-    let (target_id, target_username) = match tx_result {
-        Ok(res) => {
-            if conn.execute_batch("COMMIT").is_err() {
-                let _ = conn.execute_batch("ROLLBACK");
-                return json_error(StatusCode::INTERNAL_SERVER_ERROR, "提交失败");
-            }
-            res
-        }
-        Err((status, msg)) => {
-            let _ = conn.execute_batch("ROLLBACK");
-            return json_error(status, msg);
-        }
+    let (target_id, target_username) = match db_res {
+        Ok(Ok(res)) => res,
+        Ok(Err((status, msg))) => return json_error(status, msg),
+        Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "数据库连接失败"),
     };
 
-    if deleting || (!creating && !decrypted_password.is_empty()) {
-        let keep = if target_id == actor.id {
-            bearer_token(&headers)
-        } else {
-            None
-        };
-        let _ = auth::revoke_sessions(&conn, target_id, keep.as_deref());
+    if deleting || password_reset {
         state.security.clear_login_failures(&target_username);
     }
 
@@ -364,7 +399,7 @@ async fn manage_user(
     } else {
         "user_update"
     };
-    let detail = if !creating && !deleting && !decrypted_password.is_empty() {
+    let detail = if password_reset {
         "password_reset"
     } else {
         "ok"

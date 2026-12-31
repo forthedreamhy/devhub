@@ -58,13 +58,14 @@ async fn report_detail(
     let Ok(request_id) = id_str.parse::<i64>() else {
         return json_error(StatusCode::NOT_FOUND, "汇报通知不存在");
     };
-    let Ok(conn) = state.connect() else {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "数据库连接失败");
-    };
-    match reporting::detail(&conn, request_id) {
-        Ok(Some(detail)) => json_ok(&detail),
-        Ok(None) => json_error(StatusCode::NOT_FOUND, "汇报通知不存在"),
-        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "查询汇报详情失败"),
+    match state
+        .run_db(move |conn| reporting::detail(conn, request_id))
+        .await
+    {
+        Ok(Ok(Some(detail))) => json_ok(&detail),
+        Ok(Ok(None)) => json_error(StatusCode::NOT_FOUND, "汇报通知不存在"),
+        Ok(Err(_)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "查询汇报详情失败"),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "数据库连接失败"),
     }
 }
 
@@ -81,31 +82,42 @@ async fn create_report_request(
         return json_error(StatusCode::FORBIDDEN, "只有管理员可以发布进度汇报");
     }
     let body = parse_body_map(&raw_body);
-    let Ok(conn) = state.connect() else {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "数据库连接失败");
-    };
-    if conn.execute_batch("BEGIN IMMEDIATE").is_err() {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "事务开启失败");
-    }
-    match reporting::publish(&conn, &body, user.id) {
-        Ok(result) => {
-            if conn.execute_batch("COMMIT").is_err() {
-                let _ = conn.execute_batch("ROLLBACK");
-                return json_error(StatusCode::INTERNAL_SERVER_ERROR, "发布失败");
+    let actor_id = user.id;
+    let res = state
+        .run_db(move |conn| -> Result<Value, (StatusCode, String)> {
+            conn.execute_batch("BEGIN IMMEDIATE").map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "事务开启失败".to_string(),
+                )
+            })?;
+            match reporting::publish(conn, &body, actor_id) {
+                Ok(result) => {
+                    if conn.execute_batch("COMMIT").is_err() {
+                        let _ = conn.execute_batch("ROLLBACK");
+                        return Err((StatusCode::INTERNAL_SERVER_ERROR, "发布失败".to_string()));
+                    }
+                    Ok(result)
+                }
+                Err(msg) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    Err((
+                        StatusCode::BAD_REQUEST,
+                        if msg.is_empty() {
+                            "汇报参数无效".to_string()
+                        } else {
+                            msg
+                        },
+                    ))
+                }
             }
-            json_ok(&result)
-        }
-        Err(msg) => {
-            let _ = conn.execute_batch("ROLLBACK");
-            json_error(
-                StatusCode::BAD_REQUEST,
-                if msg.is_empty() {
-                    "汇报参数无效"
-                } else {
-                    &msg
-                },
-            )
-        }
+        })
+        .await;
+
+    match res {
+        Ok(Ok(result)) => json_ok(&result),
+        Ok(Err((status, msg))) => json_error(status, msg),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "数据库连接失败"),
     }
 }
 
@@ -121,19 +133,20 @@ async fn mark_report_read(
     let Ok(request_id) = id_str.parse::<i64>() else {
         return json_error(StatusCode::NOT_FOUND, "通知不存在");
     };
-    let Ok(conn) = state.connect() else {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "数据库连接失败");
-    };
-    let changed = conn
-        .execute(
-            "UPDATE report_notifications SET read_at=COALESCE(read_at,?1) WHERE request_id=?2 AND user_id=?3",
-            params![unix_now(), request_id, user.id],
-        )
-        .unwrap_or(0);
-    if changed > 0 {
-        json_ok(&json!({ "ok": true }))
-    } else {
-        json_error(StatusCode::NOT_FOUND, "通知不存在")
+    let uid = user.id;
+    let res = state
+        .run_db(move |conn| {
+            conn.execute(
+                "UPDATE report_notifications SET read_at=COALESCE(read_at,?1) WHERE request_id=?2 AND user_id=?3",
+                params![unix_now(), request_id, uid],
+            )
+            .unwrap_or(0)
+        })
+        .await;
+    match res {
+        Ok(changed) if changed > 0 => json_ok(&json!({ "ok": true })),
+        Ok(_) => json_error(StatusCode::NOT_FOUND, "通知不存在"),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "数据库连接失败"),
     }
 }
 

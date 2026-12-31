@@ -45,16 +45,24 @@ async fn create_project(
     if name.is_empty() || name.chars().count() > 100 {
         return json_error(StatusCode::BAD_REQUEST, "项目名称不能为空且不得超过100字");
     }
-    let Ok(conn) = state.connect() else {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "数据库连接失败");
-    };
-    match conn.execute(
-        "INSERT INTO projects(name,description,created_at) VALUES(?1,?2,?3)",
-        params![name, description, db::local_now_iso()],
-    ) {
-        Ok(_) => json_ok(&json!({ "ok": true, "id": conn.last_insert_rowid() })),
-        Err(err) if is_constraint_err(&err) => json_error(StatusCode::CONFLICT, "项目名称已存在"),
-        Err(_) => json_error(StatusCode::BAD_REQUEST, "项目参数无效"),
+    let res = state
+        .run_db(move |conn| -> Result<i64, (StatusCode, &'static str)> {
+            match conn.execute(
+                "INSERT INTO projects(name,description,created_at) VALUES(?1,?2,?3)",
+                params![name, description, db::local_now_iso()],
+            ) {
+                Ok(_) => Ok(conn.last_insert_rowid()),
+                Err(err) if is_constraint_err(&err) => {
+                    Err((StatusCode::CONFLICT, "项目名称已存在"))
+                }
+                Err(_) => Err((StatusCode::BAD_REQUEST, "项目参数无效")),
+            }
+        })
+        .await;
+    match res {
+        Ok(Ok(id)) => json_ok(&json!({ "ok": true, "id": id })),
+        Ok(Err((status, msg))) => json_error(status, msg),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "数据库连接失败"),
     }
 }
 
@@ -80,27 +88,35 @@ async fn update_project(
     if name.is_empty() || name.chars().count() > 100 {
         return json_error(StatusCode::BAD_REQUEST, "项目名称不能为空且不得超过100字");
     }
-    let Ok(conn) = state.connect() else {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "数据库连接失败");
-    };
-    let exists: Option<i64> = conn
-        .query_row(
-            "SELECT 1 FROM projects WHERE id=?1",
-            params![project_id],
-            |r| r.get(0),
-        )
-        .optional()
-        .unwrap_or(None);
-    if exists.is_none() {
-        return json_error(StatusCode::NOT_FOUND, "项目不存在");
-    }
-    match conn.execute(
-        "UPDATE projects SET name=?1, description=?2 WHERE id=?3",
-        params![name, description, project_id],
-    ) {
-        Ok(_) => json_ok(&json!({ "ok": true, "id": project_id })),
-        Err(err) if is_constraint_err(&err) => json_error(StatusCode::CONFLICT, "项目名称已存在"),
-        Err(_) => json_error(StatusCode::BAD_REQUEST, "项目参数无效"),
+    let res = state
+        .run_db(move |conn| -> Result<(), (StatusCode, &'static str)> {
+            let exists: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM projects WHERE id=?1",
+                    params![project_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .unwrap_or(None);
+            if exists.is_none() {
+                return Err((StatusCode::NOT_FOUND, "项目不存在"));
+            }
+            match conn.execute(
+                "UPDATE projects SET name=?1, description=?2 WHERE id=?3",
+                params![name, description, project_id],
+            ) {
+                Ok(_) => Ok(()),
+                Err(err) if is_constraint_err(&err) => {
+                    Err((StatusCode::CONFLICT, "项目名称已存在"))
+                }
+                Err(_) => Err((StatusCode::BAD_REQUEST, "项目参数无效")),
+            }
+        })
+        .await;
+    match res {
+        Ok(Ok(())) => json_ok(&json!({ "ok": true, "id": project_id })),
+        Ok(Err((status, msg))) => json_error(status, msg),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "数据库连接失败"),
     }
 }
 
@@ -121,72 +137,95 @@ async fn delete_project(
         return json_error(StatusCode::NOT_FOUND, "接口不存在");
     };
     let ip = client_ip(&extensions);
-    let Ok(conn) = state.connect() else {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "数据库连接失败");
-    };
-    if conn.execute_batch("BEGIN IMMEDIATE").is_err() {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "事务开启失败");
-    }
+    let actor_id = user.id;
+    let actor_name = user.name.clone();
+    let actor_username = user.username.clone();
 
-    let result: Result<(i64, i64), (StatusCode, &'static str)> = (|| {
-        let exists: Option<i64> = conn
-            .query_row(
-                "SELECT 1 FROM projects WHERE id=?1",
-                params![project_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|_| (StatusCode::CONFLICT, "项目删除失败，数据未更改"))?;
-        if exists.is_none() {
-            return Err((StatusCode::NOT_FOUND, "项目不存在"));
-        }
+    let res = state
+        .run_db(
+            move |conn| -> Result<(i64, i64), (StatusCode, &'static str)> {
+                conn.execute_batch("BEGIN IMMEDIATE")
+                    .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "事务开启失败"))?;
 
-        let task_count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM tasks WHERE project_id=?1",
-                params![project_id],
-                |r| r.get(0),
-            )
-            .map_err(|_| (StatusCode::CONFLICT, "项目删除失败，数据未更改"))?;
-        let bug_count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM bugs WHERE project_id=?1",
-                params![project_id],
-                |r| r.get(0),
-            )
-            .map_err(|_| (StatusCode::CONFLICT, "项目删除失败，数据未更改"))?;
+                let result: Result<(i64, i64), (StatusCode, &'static str)> = (|| {
+                    let exists: Option<i64> = conn
+                        .query_row(
+                            "SELECT 1 FROM projects WHERE id=?1",
+                            params![project_id],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(|_| (StatusCode::CONFLICT, "项目删除失败，数据未更改"))?;
+                    if exists.is_none() {
+                        return Err((StatusCode::NOT_FOUND, "项目不存在"));
+                    }
 
-        let deleted_at = db::local_now_iso();
-        let task_ids: Vec<i64> = {
-            let mut stmt = conn
-                .prepare("SELECT id FROM tasks WHERE project_id=?1")
-                .map_err(|_| (StatusCode::CONFLICT, "项目删除失败，数据未更改"))?;
-            let rows = stmt
-                .query_map(params![project_id], |r| r.get::<_, i64>(0))
-                .map_err(|_| (StatusCode::CONFLICT, "项目删除失败，数据未更改"))?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|_| (StatusCode::CONFLICT, "项目删除失败，数据未更改"))?;
-            rows
-        };
+                    let task_count: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM tasks WHERE project_id=?1",
+                            params![project_id],
+                            |r| r.get(0),
+                        )
+                        .map_err(|_| (StatusCode::CONFLICT, "项目删除失败，数据未更改"))?;
+                    let bug_count: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM bugs WHERE project_id=?1",
+                            params![project_id],
+                            |r| r.get(0),
+                        )
+                        .map_err(|_| (StatusCode::CONFLICT, "项目删除失败，数据未更改"))?;
 
-        for tid in task_ids {
-            db::archive_task(&conn, tid, user.id, &user.name, &user.username, &deleted_at)
-                .map_err(|_| (StatusCode::CONFLICT, "项目删除失败，数据未更改"))?;
-        }
+                    let deleted_at = db::local_now_iso();
+                    let task_ids: Vec<i64> = {
+                        let mut stmt = conn
+                            .prepare_cached("SELECT id FROM tasks WHERE project_id=?1")
+                            .map_err(|_| (StatusCode::CONFLICT, "项目删除失败，数据未更改"))?;
+                        let rows = stmt
+                            .query_map(params![project_id], |r| r.get::<_, i64>(0))
+                            .map_err(|_| (StatusCode::CONFLICT, "项目删除失败，数据未更改"))?
+                            .collect::<Result<Vec<_>, _>>()
+                            .map_err(|_| (StatusCode::CONFLICT, "项目删除失败，数据未更改"))?;
+                        rows
+                    };
 
-        conn.execute("DELETE FROM tasks WHERE project_id=?1", params![project_id])
-            .map_err(|_| (StatusCode::CONFLICT, "项目删除失败，数据未更改"))?;
-        conn.execute("DELETE FROM projects WHERE id=?1", params![project_id])
-            .map_err(|_| (StatusCode::CONFLICT, "项目删除失败，数据未更改"))?;
-        Ok((task_count, bug_count))
-    })();
+                    for tid in task_ids {
+                        db::archive_task(
+                            conn,
+                            tid,
+                            actor_id,
+                            &actor_name,
+                            &actor_username,
+                            &deleted_at,
+                        )
+                        .map_err(|_| (StatusCode::CONFLICT, "项目删除失败，数据未更改"))?;
+                    }
 
-    match result {
-        Ok((deleted_tasks, deleted_bugs)) => {
-            if conn.execute_batch("COMMIT").is_err() {
-                let _ = conn.execute_batch("ROLLBACK");
-                return json_error(StatusCode::CONFLICT, "项目删除失败，数据未更改");
-            }
+                    conn.execute("DELETE FROM tasks WHERE project_id=?1", params![project_id])
+                        .map_err(|_| (StatusCode::CONFLICT, "项目删除失败，数据未更改"))?;
+                    conn.execute("DELETE FROM projects WHERE id=?1", params![project_id])
+                        .map_err(|_| (StatusCode::CONFLICT, "项目删除失败，数据未更改"))?;
+                    Ok((task_count, bug_count))
+                })();
+
+                match result {
+                    Ok(counts) => {
+                        if conn.execute_batch("COMMIT").is_err() {
+                            let _ = conn.execute_batch("ROLLBACK");
+                            return Err((StatusCode::CONFLICT, "项目删除失败，数据未更改"));
+                        }
+                        Ok(counts)
+                    }
+                    Err(err) => {
+                        let _ = conn.execute_batch("ROLLBACK");
+                        Err(err)
+                    }
+                }
+            },
+        )
+        .await;
+
+    match res {
+        Ok(Ok((deleted_tasks, deleted_bugs))) => {
             security::audit_log(
                 "project_delete",
                 &user.username,
@@ -202,10 +241,8 @@ async fn delete_project(
                 "deleted_bugs": deleted_bugs,
             }))
         }
-        Err((status, msg)) => {
-            let _ = conn.execute_batch("ROLLBACK");
-            json_error(status, msg)
-        }
+        Ok(Err((status, msg))) => json_error(status, msg),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "数据库连接失败"),
     }
 }
 
@@ -232,51 +269,57 @@ async fn create_module(
         return json_error(StatusCode::BAD_REQUEST, "模块名称不能为空且不得超过100字");
     }
 
-    let Ok(conn) = state.connect() else {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "数据库连接失败");
-    };
-    if conn.execute_batch("BEGIN IMMEDIATE").is_err() {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "事务开启失败");
-    }
+    let res = state
+        .run_db(move |conn| -> Result<i64, (StatusCode, &'static str)> {
+            conn.execute_batch("BEGIN IMMEDIATE")
+                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "事务开启失败"))?;
 
-    let res: Result<i64, (StatusCode, &'static str)> = (|| {
-        let exists: Option<i64> = conn
-            .query_row(
-                "SELECT 1 FROM projects WHERE id=?1",
-                params![project_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|_| (StatusCode::BAD_REQUEST, "模块参数无效"))?;
-        if exists.is_none() {
-            return Err((StatusCode::NOT_FOUND, "项目不存在"));
-        }
-        conn.execute(
-            "INSERT INTO modules(project_id,name,description) VALUES(?1,?2,?3)",
-            params![project_id, name, description],
-        )
-        .map_err(|err| {
-            if is_constraint_err(&err) {
-                (StatusCode::CONFLICT, "同一项目中模块名称不能重复")
-            } else {
-                (StatusCode::BAD_REQUEST, "模块参数无效")
+            let res: Result<i64, (StatusCode, &'static str)> = (|| {
+                let exists: Option<i64> = conn
+                    .query_row(
+                        "SELECT 1 FROM projects WHERE id=?1",
+                        params![project_id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|_| (StatusCode::BAD_REQUEST, "模块参数无效"))?;
+                if exists.is_none() {
+                    return Err((StatusCode::NOT_FOUND, "项目不存在"));
+                }
+                conn.execute(
+                    "INSERT INTO modules(project_id,name,description) VALUES(?1,?2,?3)",
+                    params![project_id, name, description],
+                )
+                .map_err(|err| {
+                    if is_constraint_err(&err) {
+                        (StatusCode::CONFLICT, "同一项目中模块名称不能重复")
+                    } else {
+                        (StatusCode::BAD_REQUEST, "模块参数无效")
+                    }
+                })?;
+                Ok(conn.last_insert_rowid())
+            })();
+
+            match res {
+                Ok(module_id) => {
+                    if conn.execute_batch("COMMIT").is_err() {
+                        let _ = conn.execute_batch("ROLLBACK");
+                        return Err((StatusCode::INTERNAL_SERVER_ERROR, "保存失败"));
+                    }
+                    Ok(module_id)
+                }
+                Err(err) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    Err(err)
+                }
             }
-        })?;
-        Ok(conn.last_insert_rowid())
-    })();
+        })
+        .await;
 
     match res {
-        Ok(module_id) => {
-            if conn.execute_batch("COMMIT").is_err() {
-                let _ = conn.execute_batch("ROLLBACK");
-                return json_error(StatusCode::INTERNAL_SERVER_ERROR, "保存失败");
-            }
-            json_ok(&json!({ "ok": true, "id": module_id }))
-        }
-        Err((status, msg)) => {
-            let _ = conn.execute_batch("ROLLBACK");
-            json_error(status, msg)
-        }
+        Ok(Ok(module_id)) => json_ok(&json!({ "ok": true, "id": module_id })),
+        Ok(Err((status, msg))) => json_error(status, msg),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "数据库连接失败"),
     }
 }
 
@@ -303,51 +346,57 @@ async fn update_module(
         return json_error(StatusCode::BAD_REQUEST, "模块名称不能为空且不得超过100字");
     }
 
-    let Ok(conn) = state.connect() else {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "数据库连接失败");
-    };
-    if conn.execute_batch("BEGIN IMMEDIATE").is_err() {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "事务开启失败");
-    }
+    let res = state
+        .run_db(move |conn| -> Result<(), (StatusCode, &'static str)> {
+            conn.execute_batch("BEGIN IMMEDIATE")
+                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "事务开启失败"))?;
 
-    let res: Result<(), (StatusCode, &'static str)> = (|| {
-        let exists: Option<i64> = conn
-            .query_row(
-                "SELECT 1 FROM modules WHERE id=?1",
-                params![module_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|_| (StatusCode::BAD_REQUEST, "模块参数无效"))?;
-        if exists.is_none() {
-            return Err((StatusCode::NOT_FOUND, "模块不存在"));
-        }
-        conn.execute(
-            "UPDATE modules SET name=?1, description=?2 WHERE id=?3",
-            params![name, description, module_id],
-        )
-        .map_err(|err| {
-            if is_constraint_err(&err) {
-                (StatusCode::CONFLICT, "同一项目中模块名称不能重复")
-            } else {
-                (StatusCode::BAD_REQUEST, "模块参数无效")
+            let res: Result<(), (StatusCode, &'static str)> = (|| {
+                let exists: Option<i64> = conn
+                    .query_row(
+                        "SELECT 1 FROM modules WHERE id=?1",
+                        params![module_id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|_| (StatusCode::BAD_REQUEST, "模块参数无效"))?;
+                if exists.is_none() {
+                    return Err((StatusCode::NOT_FOUND, "模块不存在"));
+                }
+                conn.execute(
+                    "UPDATE modules SET name=?1, description=?2 WHERE id=?3",
+                    params![name, description, module_id],
+                )
+                .map_err(|err| {
+                    if is_constraint_err(&err) {
+                        (StatusCode::CONFLICT, "同一项目中模块名称不能重复")
+                    } else {
+                        (StatusCode::BAD_REQUEST, "模块参数无效")
+                    }
+                })?;
+                Ok(())
+            })();
+
+            match res {
+                Ok(()) => {
+                    if conn.execute_batch("COMMIT").is_err() {
+                        let _ = conn.execute_batch("ROLLBACK");
+                        return Err((StatusCode::INTERNAL_SERVER_ERROR, "保存失败"));
+                    }
+                    Ok(())
+                }
+                Err(err) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    Err(err)
+                }
             }
-        })?;
-        Ok(())
-    })();
+        })
+        .await;
 
     match res {
-        Ok(()) => {
-            if conn.execute_batch("COMMIT").is_err() {
-                let _ = conn.execute_batch("ROLLBACK");
-                return json_error(StatusCode::INTERNAL_SERVER_ERROR, "保存失败");
-            }
-            json_ok(&json!({ "ok": true, "id": module_id }))
-        }
-        Err((status, msg)) => {
-            let _ = conn.execute_batch("ROLLBACK");
-            json_error(status, msg)
-        }
+        Ok(Ok(())) => json_ok(&json!({ "ok": true, "id": module_id })),
+        Ok(Err((status, msg))) => json_error(status, msg),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "数据库连接失败"),
     }
 }
 
@@ -367,42 +416,48 @@ async fn delete_module(
         return json_error(StatusCode::BAD_REQUEST, "模块参数无效");
     };
 
-    let Ok(conn) = state.connect() else {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "数据库连接失败");
-    };
-    if conn.execute_batch("BEGIN IMMEDIATE").is_err() {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "事务开启失败");
-    }
+    let res = state
+        .run_db(move |conn| -> Result<(), (StatusCode, &'static str)> {
+            conn.execute_batch("BEGIN IMMEDIATE")
+                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "事务开启失败"))?;
 
-    let res: Result<(), (StatusCode, &'static str)> = (|| {
-        let exists: Option<i64> = conn
-            .query_row(
-                "SELECT 1 FROM modules WHERE id=?1",
-                params![module_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|_| (StatusCode::BAD_REQUEST, "模块参数无效"))?;
-        if exists.is_none() {
-            return Err((StatusCode::NOT_FOUND, "模块不存在"));
-        }
-        conn.execute("DELETE FROM modules WHERE id=?1", params![module_id])
-            .map_err(|_| (StatusCode::BAD_REQUEST, "模块参数无效"))?;
-        Ok(())
-    })();
+            let res: Result<(), (StatusCode, &'static str)> = (|| {
+                let exists: Option<i64> = conn
+                    .query_row(
+                        "SELECT 1 FROM modules WHERE id=?1",
+                        params![module_id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|_| (StatusCode::BAD_REQUEST, "模块参数无效"))?;
+                if exists.is_none() {
+                    return Err((StatusCode::NOT_FOUND, "模块不存在"));
+                }
+                conn.execute("DELETE FROM modules WHERE id=?1", params![module_id])
+                    .map_err(|_| (StatusCode::BAD_REQUEST, "模块参数无效"))?;
+                Ok(())
+            })();
+
+            match res {
+                Ok(()) => {
+                    if conn.execute_batch("COMMIT").is_err() {
+                        let _ = conn.execute_batch("ROLLBACK");
+                        return Err((StatusCode::INTERNAL_SERVER_ERROR, "保存失败"));
+                    }
+                    Ok(())
+                }
+                Err(err) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    Err(err)
+                }
+            }
+        })
+        .await;
 
     match res {
-        Ok(()) => {
-            if conn.execute_batch("COMMIT").is_err() {
-                let _ = conn.execute_batch("ROLLBACK");
-                return json_error(StatusCode::INTERNAL_SERVER_ERROR, "保存失败");
-            }
-            json_ok(&json!({ "ok": true, "id": module_id }))
-        }
-        Err((status, msg)) => {
-            let _ = conn.execute_batch("ROLLBACK");
-            json_error(status, msg)
-        }
+        Ok(Ok(())) => json_ok(&json!({ "ok": true, "id": module_id })),
+        Ok(Err((status, msg))) => json_error(status, msg),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "数据库连接失败"),
     }
 }
 

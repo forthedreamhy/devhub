@@ -15,7 +15,7 @@ use crate::{crypto, defects, password_policy, reporting, roles, weekly};
 
 const MAX_IDLE_CONNS: usize = 16;
 
-/// Open a SQLite connection tuned for WAL concurrency, foreign keys, and 16 MiB page cache.
+/// Open a SQLite connection tuned for WAL concurrency, foreign keys, 16 MiB page cache, and 64 MiB mmap.
 pub fn connect(path: &Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
@@ -23,7 +23,29 @@ pub fn connect(path: &Path) -> rusqlite::Result<Connection> {
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "cache_size", -16000)?;
     conn.pragma_update(None, "temp_store", "MEMORY")?;
+    let _ = conn.pragma_update(None, "mmap_size", 67_108_864i64);
+    let _ = conn.pragma_update(None, "wal_autocheckpoint", 1000);
     Ok(conn)
+}
+
+/// Purge expired sessions/challenges, refresh query planner stats, and passively checkpoint WAL.
+pub fn run_maintenance(conn: &Connection) -> rusqlite::Result<(usize, usize)> {
+    let now = unix_now();
+    let purged_tokens = conn.execute(
+        "DELETE FROM auth_tokens WHERE expires_at <= ?1",
+        params![now],
+    )?;
+    let purged_challenges = conn.execute(
+        "DELETE FROM credential_challenges WHERE expires_at <= ?1",
+        params![now],
+    )?;
+    let _ = conn.execute_batch("PRAGMA optimize; PRAGMA wal_checkpoint(PASSIVE);");
+    Ok((purged_tokens, purged_challenges))
+}
+
+/// Flush and truncate the WAL journal cleanly during graceful shutdown.
+pub fn checkpoint_truncate(conn: &Connection) {
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
 }
 
 /// Lightweight, zero-overhead RAII SQLite connection pool reusing open handles & prepared statements.

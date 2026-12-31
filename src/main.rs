@@ -4,6 +4,7 @@ use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
@@ -98,6 +99,50 @@ fn default_static_root() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
+#[cfg(unix)]
+fn warn_insecure_key_permissions(path: &Path, label: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    if let Ok(meta) = std::fs::metadata(path) {
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            eprintln!(
+                "[SECURITY WARNING] {label} ({}) has overly permissive mode {:04o}; recommend running `chmod 600 {}`",
+                path.display(),
+                mode,
+                path.display()
+            );
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn warn_insecure_key_permissions(_path: &Path, _label: &str) {}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                let _ = sig.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
@@ -140,6 +185,12 @@ async fn main() {
             std::process::exit(1);
         }
     };
+
+    warn_insecure_key_permissions(&cfg.tls.keyfile, "TLS private key");
+    warn_insecure_key_permissions(
+        &cfg.login_encryption.private_key_file,
+        "Login encryption private key",
+    );
 
     let tls_config = match load_tls_config(&cfg.tls.certfile, &cfg.tls.keyfile) {
         Ok(c) => c,
@@ -249,17 +300,30 @@ async fn main() {
         });
     }
 
+    let maintenance_state = state.clone();
+    let maintenance_task = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(600));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Skip immediate startup tick; init_db already cleaned expired tokens.
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let _ = maintenance_state.run_db(db::run_maintenance).await;
+        }
+    });
+
     let https_handle = axum_server::Handle::new();
     let shutdown_https = https_handle.clone();
     let shutdown_redirect = redirect_handle.clone();
     tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
+        shutdown_signal().await;
         shutdown_https.graceful_shutdown(Some(Duration::from_secs(2)));
         if let Some(h) = shutdown_redirect {
             h.graceful_shutdown(Some(Duration::from_secs(2)));
         }
     });
 
+    let shutdown_pool = Arc::clone(&state.pool);
     let app = build_router(state);
     let https_server = match axum_server::from_tcp_rustls(https_listener, tls_config) {
         Ok(s) => s,
@@ -268,11 +332,20 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    if let Err(err) = https_server
+    let serve_result = https_server
         .handle(https_handle)
         .serve(app.into_make_service_with_connect_info::<SocketAddr>())
-        .await
-    {
+        .await;
+
+    maintenance_task.abort();
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Ok(conn) = shutdown_pool.get() {
+            db::checkpoint_truncate(&conn);
+        }
+    })
+    .await;
+
+    if let Err(err) = serve_result {
         eprintln!("HTTPS server exited with error: {err}");
         std::process::exit(1);
     }

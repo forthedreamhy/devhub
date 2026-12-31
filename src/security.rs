@@ -20,6 +20,7 @@ pub struct RateLimitConfig {
     pub login_user_failure_window: Duration,
     pub login_user_lockout: Duration,
     pub max_active_challenges: i64,
+    pub max_sessions_per_user: i64,
 }
 
 impl Default for RateLimitConfig {
@@ -33,6 +34,7 @@ impl Default for RateLimitConfig {
             login_user_failure_window: Duration::from_secs(600),
             login_user_lockout: Duration::from_secs(300),
             max_active_challenges: 2000,
+            max_sessions_per_user: 20,
         }
     }
 }

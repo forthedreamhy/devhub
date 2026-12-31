@@ -7,13 +7,13 @@ use std::sync::OnceLock;
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::Writer;
 use regex::Regex;
-use rusqlite::Connection;
+use rusqlite::{params_from_iter, Connection};
 use serde_json::Value;
 use unicode_width::UnicodeWidthChar;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
-use crate::weekly::{self, WeeklyEntry, WeeklyReportDetail};
+use crate::weekly::{WeeklyEntry, WeeklyReportDetail};
 
 pub const NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 const PACKAGE_NS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
@@ -137,11 +137,85 @@ pub fn snapshot(
         }
     }
 
+    // Batch fetch all requested weekly reports and their entries in 2 SQL queries (eliminates 2N N+1).
+    let placeholders = vec!["?"; unique_ids.len()].join(",");
+    let req_sql = format!(
+        "SELECT id, title, week_start, week_end, due_at, note, created_by, created_at \
+         FROM weekly_requests WHERE id IN ({placeholders})"
+    );
+    let mut reports_map: HashMap<i64, WeeklyReportDetail> =
+        HashMap::with_capacity(unique_ids.len());
+    {
+        let mut stmt = db
+            .prepare(&req_sql)
+            .map_err(|e| ExportError::Internal(e.to_string()))?;
+        let mut rows = stmt
+            .query(params_from_iter(unique_ids.iter()))
+            .map_err(|e| ExportError::Internal(e.to_string()))?;
+        while let Some(r) = rows
+            .next()
+            .map_err(|e| ExportError::Internal(e.to_string()))?
+        {
+            let id: i64 = r.get(0).map_err(|e| ExportError::Internal(e.to_string()))?;
+            reports_map.insert(
+                id,
+                WeeklyReportDetail {
+                    id,
+                    title: r.get(1).map_err(|e| ExportError::Internal(e.to_string()))?,
+                    week_start: r.get(2).map_err(|e| ExportError::Internal(e.to_string()))?,
+                    week_end: r.get(3).map_err(|e| ExportError::Internal(e.to_string()))?,
+                    due_at: r.get(4).map_err(|e| ExportError::Internal(e.to_string()))?,
+                    note: r.get(5).map_err(|e| ExportError::Internal(e.to_string()))?,
+                    created_by: r.get(6).map_err(|e| ExportError::Internal(e.to_string()))?,
+                    created_at: r.get(7).map_err(|e| ExportError::Internal(e.to_string()))?,
+                    entries: Vec::new(),
+                },
+            );
+        }
+    }
+
+    let entries_sql = format!(
+        "SELECT e.request_id, e.user_id, e.completed_work, e.next_plan, e.issues, \
+                e.read_at, e.submitted_at, e.updated_at, e.content, u.name, u.username \
+         FROM weekly_entries e JOIN users u ON u.id=e.user_id \
+         WHERE e.request_id IN ({placeholders}) AND u.deleted_at IS NULL \
+         ORDER BY e.request_id, u.id"
+    );
+    {
+        let mut stmt = db
+            .prepare(&entries_sql)
+            .map_err(|e| ExportError::Internal(e.to_string()))?;
+        let mut rows = stmt
+            .query(params_from_iter(unique_ids.iter()))
+            .map_err(|e| ExportError::Internal(e.to_string()))?;
+        while let Some(r) = rows
+            .next()
+            .map_err(|e| ExportError::Internal(e.to_string()))?
+        {
+            let req_id: i64 = r.get(0).map_err(|e| ExportError::Internal(e.to_string()))?;
+            if let Some(report) = reports_map.get_mut(&req_id) {
+                report.entries.push(WeeklyEntry {
+                    request_id: req_id,
+                    user_id: r.get(1).map_err(|e| ExportError::Internal(e.to_string()))?,
+                    completed_work: r.get(2).map_err(|e| ExportError::Internal(e.to_string()))?,
+                    next_plan: r.get(3).map_err(|e| ExportError::Internal(e.to_string()))?,
+                    issues: r.get(4).map_err(|e| ExportError::Internal(e.to_string()))?,
+                    read_at: r.get(5).map_err(|e| ExportError::Internal(e.to_string()))?,
+                    submitted_at: r.get(6).map_err(|e| ExportError::Internal(e.to_string()))?,
+                    updated_at: r.get(7).map_err(|e| ExportError::Internal(e.to_string()))?,
+                    content: r.get(8).map_err(|e| ExportError::Internal(e.to_string()))?,
+                    name: r.get(9).map_err(|e| ExportError::Internal(e.to_string()))?,
+                    username: r
+                        .get(10)
+                        .map_err(|e| ExportError::Internal(e.to_string()))?,
+                });
+            }
+        }
+    }
+
     let mut reports = Vec::with_capacity(unique_ids.len());
     for request_id in unique_ids {
-        let report = weekly::detail_typed(db, request_id)
-            .map_err(|e| ExportError::Internal(e.to_string()))?;
-        let Some(report) = report else {
+        let Some(report) = reports_map.remove(&request_id) else {
             return Err(ExportError::NotFound(
                 "所选周报任务不存在，请刷新后重试".to_string(),
             ));
@@ -592,7 +666,9 @@ pub fn build(reports: &[WeeklyReportDetail]) -> Result<Vec<u8>, ExportError> {
 
     write_end_elem(&mut sheet, "worksheet").map_err(ExportError::Internal)?;
     let sheet_xml = sheet.into_inner();
-    let styles_xml = build_styles_xml().map_err(ExportError::Internal)?;
+    static STYLES_XML: OnceLock<Vec<u8>> = OnceLock::new();
+    let styles_xml =
+        STYLES_XML.get_or_init(|| build_styles_xml().expect("build static OOXML styles.xml"));
 
     let workbook_xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
@@ -637,7 +713,7 @@ pub fn build(reports: &[WeeklyReportDetail]) -> Result<Vec<u8>, ExportError> {
             ("_rels/.rels", root_rels.as_bytes()),
             ("xl/workbook.xml", workbook_xml.as_bytes()),
             ("xl/_rels/workbook.xml.rels", workbook_rels.as_bytes()),
-            ("xl/styles.xml", &styles_xml),
+            ("xl/styles.xml", styles_xml.as_slice()),
             ("xl/worksheets/sheet1.xml", &sheet_xml),
         ];
 

@@ -24,14 +24,14 @@
 - **缺陷管理与图片附件**：支持严重 / 一般 / 轻微分级、创建人自动作为默认验证人、需求/测试/创建人验证待验证缺陷、完整流转事件日志；支持上传或粘贴最多 5 张图片（单张 ≤ 5MB，严格校验 PNG / JPEG / GIF / WebP 魔数）存入 SQLite。
 - **人员排期与统一“我的代办”**：按起止日期计算有效研发人员的未完成及逾期任务/缺陷占用情况；“我的代办”统一聚合研发任务、周报、进度汇报与缺陷事项。
 - **端到端纵深安全机制**：
-  - 强制 **TLS 1.2+**；明文 HTTP 端口对 `GET` 归一化路径后返回 `302` 跳转 HTTPS，对写入方法返回 `403 JSON`；全站响应附带 `Strict-Transport-Security`、`Content-Security-Policy`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`、`Permissions-Policy` 与 `X-Content-Type-Options: nosniff`。
-  - 密码采用独立随机盐 `scrypt` 哈希（`N=16384, r=8, p=5, dklen=64`），登录时自动将旧格式 `<salt>:<digest>` 升级为新格式，并对不存在账号执行等时校验防用户名枚举。
+  - 强制 **TLS 1.2+**；明文 HTTP 端口对 `GET`/`HEAD` 归一化路径后返回 `302` 跳转 HTTPS，对写入方法返回 `403 JSON`；全站响应附带 `Strict-Transport-Security`、`Content-Security-Policy`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`、`Permissions-Policy` 与 `X-Content-Type-Options: nosniff`。
+  - 密码采用独立随机盐 `scrypt` 哈希（`N=16384, r=8, p=5, dklen=64`），登录时自动将旧格式 `<salt>:<digest>` 升级为新格式，并对不存在账号执行等时校验防用户名枚举；内存中密钥与明文凭据缓冲区通过 `zeroize` 在作用域结束时主动清零。
   - 登录、改密及管理员新建/重置密码均通过浏览器原生 Web Crypto API（`client_credentials.js`）使用 **RSA-OAEP-SHA256 + AES-256-GCM** 一次性加密信封传输，凭据消费即删，内置按 IP 滑动窗口限流、连续失败临时锁定（`429` + `Retry-After`）、挑战表容量上限与路由级请求体大小限制（认证 `64 KiB` / 常规 `256 KiB` / 缺陷图片上传 `40 MiB`）。
-  - 随机 Bearer Token 仅在服务端保存 SHA-256 摘要，支持活跃会话自动滑动续期（`POST /api/auth/refresh`），改密/重置/删号时自动撤销关联会话；Unix 下自动收敛 `project.db` 权限为 `0600` 并输出防日志注入的 `[AUDIT]` 安全审计日志。
-- **极致性能与交互体验**：
-  - SQLite **WAL 并发模式** + 16 MiB 页缓存 + RAII 连接池 + 复合索引，所有高频接口（`/api/data`、`/api/notifications`、`/api/bugs`、`/api/developer-availability`）零 N+1 批量查询并通过 `spawn_blocking` 与异步工作线程解耦。
-  - 静态资源启动预渲染常驻内存，支持强 `ETag` / `304 Not Modified` 及全站 `gzip` / `br` 透明压缩；Release 构建启用 Thin-LTO 与符号裁剪。
-  - 后台 30 秒轻量轮询 `/api/notifications`（不打断滚动与表单输入）；支持密码显隐切换、登录防连点、过期前提示与活跃自动续期、周报与新建缺陷本地草稿自动暂存（登出自动清空）、搜索 150ms 防抖及 `/` 快捷聚焦搜索框。
+  - 随机 Bearer Token 仅在服务端保存 SHA-256 摘要，支持活跃会话自动滑动续期（`POST /api/auth/refresh`）与单账号活跃会话数上限（默认 20 个，超限自动淘汰最旧会话），改密/重置/删号时自动撤销关联会话；Unix 下自动收敛 `project.db` 权限为 `0600`、启动校验私钥文件权限并输出防日志注入的 `[AUDIT]` 安全审计日志。
+- **极致性能、高可用与交互体验**：
+  - SQLite **WAL 并发模式** + 16 MiB 页缓存 + 64 MiB `mmap_size` + RAII 连接池 + 复合索引 + 定时后台维护（清理过期会话/挑战、`PRAGMA optimize`、WAL 被动检查点），全量读写路由与批量周报导出零 N+1 并通过 `spawn_blocking` 与异步工作线程解耦；优雅响应 `SIGINT`/`SIGTERM` 并在退出前执行 `PRAGMA wal_checkpoint(TRUNCATE)`。
+  - 静态资源启动预渲染常驻内存，SPKI 公钥与 OOXML 样式表启动预计算缓存，支持强 `ETag` / `304 Not Modified` 及全站 `gzip` / `br` 透明压缩；提供只读无状态健康探针 `GET /healthz`；Release 构建启用 Thin-LTO 与符号裁剪。
+  - 后台 30 秒轻量轮询 `/api/notifications`（不打断滚动与表单输入）；支持顶栏一键刷新、密码显隐切换与实时复杂度检查清单、文本框实时字数统计、周报与新建缺陷本地草稿自动暂存与一键清空（登出自动清空）、搜索 150ms 防抖、`/` 快捷聚焦搜索框、`Ctrl+Enter` / `Cmd+Enter` 快捷提交弹窗表单及弹窗焦点自动恢复。
 
 ---
 
@@ -117,6 +117,7 @@ Rust 版与原 Python 版共享 100% 兼容的 `project.db` 数据库结构和 `
 - 容器以非 root 用户（`devhub`, UID `10001`）运行，`docker-compose.yml` 默认启用 `read_only: true` 只读根文件系统、`tmpfs: /tmp`、`cap_drop: [ALL]` 与 `no-new-privileges:true` 最小权限加固。
 - 所有持久化数据集中保存在 `/data` 卷中：`/data/config.json`、`/data/project.db`、`/data/certs/`。
 - 首次启动时若 `/data` 中缺少配置文件或证书/私钥，入口脚本会自动生成；后续重启直接复用已有数据。
+- 内置 HTTPS `HEALTHCHECK` 探测只读端点 `/healthz`（零写入，不污染挑战表），并支持 `SIGTERM` 优雅停机与 SQLite WAL 自动刷盘截断。
 
 #### 3.1 使用 Docker Compose 一键部署（推荐）
 
@@ -263,14 +264,14 @@ Key features:
 - **Defect Tracking with Image Attachments**: Severity levels (`严重` / `一般` / `轻微`), creator-as-default-verifier workflow, verification by any `product`/`test` role or creator, full event history, and up to 5 embedded images (≤ 5 MiB each) stored in SQLite with strict PNG / JPEG / GIF / WebP magic-byte verification.
 - **Developer Availability & Unified "My To-dos"**: Date-range overlap calculation across active/overdue tasks and optional open defects; unified to-do view across tasks, weekly reports, progress reports, and defects.
 - **Defense-in-Depth Security**:
-  - Enforced **TLS 1.2+**; plaintext HTTP port normalizes leading slashes before `302` redirecting `GET` requests to HTTPS and returns `403 JSON` for write methods; all HTTPS responses carry `Strict-Transport-Security`, `Content-Security-Policy`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Permissions-Policy`, and `X-Content-Type-Options: nosniff`.
-  - Salted `scrypt` password hashing (`N=16384, r=8, p=5, dklen=64`) with automatic login-time upgrade from legacy `<salt>:<digest>` (`p=1`) hashes and constant-time dummy verification on unknown usernames to prevent account enumeration.
+  - Enforced **TLS 1.2+**; plaintext HTTP port normalizes leading slashes before `302` redirecting `GET`/`HEAD` requests to HTTPS and returns `403 JSON` for write methods; all HTTPS responses carry `Strict-Transport-Security`, `Content-Security-Policy`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Permissions-Policy`, and `X-Content-Type-Options: nosniff`.
+  - Salted `scrypt` password hashing (`N=16384, r=8, p=5, dklen=64`) with automatic login-time upgrade from legacy `<salt>:<digest>` (`p=1`) hashes, constant-time dummy verification on unknown usernames to prevent enumeration, and `zeroize` memory scrubbing for decrypted keys, passwords, and derived digests.
   - Browser Web Crypto API (`client_credentials.js`) hybrid credential envelopes using **RSA-OAEP-SHA256 + AES-256-GCM** with atomic one-use challenges, sliding-window IP rate limits, per-user brute-force lockout (`429` + `Retry-After`), challenge table capacity caps, and per-route request body size limits (`64 KiB` auth / `256 KiB` JSON / `40 MiB` defect image uploads).
-  - Random Bearer tokens stored only as SHA-256 hex digests, supporting active session sliding renewal (`POST /api/auth/refresh`), automatic revocation on logout/password-change/reset/deletion, Unix `0600` database file permissions, and log-injection-safe `[AUDIT]` security logging.
-- **High Performance & Polished UX**:
-  - SQLite **WAL concurrency mode** + 16 MiB page cache + RAII connection pool + composite indexes, with N+1-free batched queries across `/api/data`, `/api/notifications`, `/api/bugs`, and `/api/developer-availability` offloaded via `spawn_blocking`.
-  - Memory-resident pre-rendered static asset cache with strong `ETag` / `304 Not Modified` revalidation, transparent `gzip` / `br` HTTP compression, and Thin-LTO + symbol-stripped release builds.
-  - Non-disruptive 30s background polling via `/api/notifications`, accessible password visibility toggles, login double-submit protection, pre-expiry reminders with sliding auto-renewal, local `sessionStorage` draft auto-save for weekly reports and new bugs (cleared on logout), 150ms search debounce, and `/` shortcut to focus the active search bar.
+  - Random Bearer tokens stored only as SHA-256 hex digests, supporting active session sliding renewal (`POST /api/auth/refresh`), a per-user active session cap (default 20, pruning oldest tokens atomically), automatic revocation on logout/password-change/reset/deletion, Unix `0600` database permissions, startup private-key permission warnings, and log-injection-safe `[AUDIT]` logging.
+- **High Performance, Resilience & Polished UX**:
+  - SQLite **WAL concurrency mode** + 16 MiB page cache + 64 MiB `mmap_size` + RAII connection pool + composite indexes + periodic background maintenance (expired token/challenge purge, `PRAGMA optimize`, passive WAL checkpoint), with all read/write routes and batched weekly exports offloaded via `spawn_blocking` and clean `SIGINT`/`SIGTERM` graceful shutdown flushing WAL via `PRAGMA wal_checkpoint(TRUNCATE)`.
+  - Memory-resident pre-rendered static asset cache, pre-computed SPKI public key & OOXML stylesheet caches, strong `ETag` / `304 Not Modified` revalidation, transparent `gzip` / `br` HTTP compression, read-only `GET /healthz` probe, and Thin-LTO + symbol-stripped release builds.
+  - Non-disruptive 30s background polling via `/api/notifications`, header workspace refresh button, accessible password visibility toggles and live password-strength checklist, live character counters on length-limited fields, local `sessionStorage` draft auto-save with one-click clear for weekly reports and new bugs (cleared on logout), 150ms search debounce, `/` shortcut to focus search, `Ctrl+Enter`/`Cmd+Enter` modal form submission, and accessible modal focus restoration.
 
 ---
 
@@ -356,7 +357,7 @@ The repository includes a multi-stage `Dockerfile`, `docker-compose.yml`, contai
 - Runs as non-root user `devhub` (UID `10001`), hardened in `docker-compose.yml` with `read_only: true`, `tmpfs: [/tmp]`, `cap_drop: [ALL]`, and `security_opt: [no-new-privileges:true]`.
 - Persists all runtime state under `/data`: `/data/config.json`, `/data/project.db`, and `/data/certs/`.
 - On first startup, automatically initializes `/data/config.json`, self-signed TLS certs, and an RSA-3072 login encryption key if absent, and reuses them across restarts.
-- Includes a built-in HTTPS `HEALTHCHECK` against `/api/auth/public-key`.
+- Includes a built-in HTTPS `HEALTHCHECK` against read-only `/healthz` (zero writes, never creates challenges) and clean `SIGTERM` graceful shutdown with SQLite WAL truncation.
 
 #### 3.1 Docker Compose (Recommended)
 

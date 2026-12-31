@@ -12,6 +12,7 @@ use axum::Router;
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 
 use crate::auth::{self, AuthUser};
 use crate::http::{
@@ -34,11 +35,11 @@ async fn public_key(State(state): State<AppState>, extensions: Extensions) -> Re
         return json_rate_limited(retry_after, "请求过于频繁，请稍后再试");
     }
 
-    let key = Arc::clone(&state.login_key);
+    let spki_b64 = Arc::clone(&state.login_public_key_b64);
     let ttl = state.config.login_encryption.challenge_ttl_seconds;
     let max_active = state.security.config.max_active_challenges;
     match state
-        .run_db(move |db| crypto::create_challenge_bounded(db, &key, ttl, max_active))
+        .run_db(move |db| crypto::create_challenge_with_spki(db, &spki_b64, ttl, max_active))
         .await
     {
         Ok(Ok(challenge)) => json_ok(&challenge),
@@ -152,7 +153,7 @@ async fn login(State(state): State<AppState>, extensions: Extensions, body: Byte
         return json_error(StatusCode::BAD_REQUEST, "登录凭据无效");
     };
     let username = raw_username.trim().to_string();
-    let password = password.to_string();
+    let password = Zeroizing::new(password.to_string());
 
     if let Err(retry_after) = state.security.check_user_lockout(&username) {
         security::audit_log(
@@ -255,54 +256,88 @@ async fn login(State(state): State<AppState>, extensions: Extensions, body: Byte
     let token_digest = auth::token_hash(&token);
     let now = auth::unix_now();
     let ttl = state.config.auth.token_ttl_seconds;
+    let max_sessions = state.security.config.max_sessions_per_user;
     let uname_for_log = uname.clone();
 
     let session_res = state
         .run_db(move |db| -> Result<AuthUser, (StatusCode, &'static str)> {
-            let current_hash: Option<String> = db
-                .query_row(
-                    "SELECT password_hash FROM users WHERE id = ?1 AND deleted_at IS NULL",
-                    params![uid],
-                    |r| r.get(0),
-                )
-                .optional()
+            db.execute_batch("BEGIN IMMEDIATE")
                 .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "登录失败"))?;
 
-            if current_hash.as_deref() != Some(saved_hash.as_str()) {
-                return Err((StatusCode::UNAUTHORIZED, "账号已更新，请重新登录"));
-            }
+            let tx = (|| -> Result<AuthUser, (StatusCode, &'static str)> {
+                let current_hash: Option<String> = db
+                    .query_row(
+                        "SELECT password_hash FROM users WHERE id = ?1 AND deleted_at IS NULL",
+                        params![uid],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "登录失败"))?;
 
-            if let Some(upgraded) = upgraded_hash.as_deref() {
+                if current_hash.as_deref() != Some(saved_hash.as_str()) {
+                    return Err((StatusCode::UNAUTHORIZED, "账号已更新，请重新登录"));
+                }
+
+                if let Some(upgraded) = upgraded_hash.as_deref() {
+                    db.execute(
+                        "UPDATE users SET password_hash = ?1 WHERE id = ?2",
+                        params![upgraded, uid],
+                    )
+                    .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "密码升级失败"))?;
+                }
+
                 db.execute(
-                    "UPDATE users SET password_hash = ?1 WHERE id = ?2",
-                    params![upgraded, uid],
+                    "DELETE FROM auth_tokens WHERE expires_at <= ?1",
+                    params![now],
                 )
-                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "密码升级失败"))?;
+                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "创建会话失败"))?;
+                db.execute(
+                    "INSERT INTO auth_tokens VALUES(?1, ?2, ?3, ?4)",
+                    params![token_digest, uid, now, now + ttl],
+                )
+                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "创建会话失败"))?;
+
+                if max_sessions > 0 {
+                    db.execute(
+                        "DELETE FROM auth_tokens \
+                         WHERE user_id = ?1 AND token_hash NOT IN (\
+                             SELECT token_hash FROM auth_tokens \
+                             WHERE user_id = ?1 \
+                             ORDER BY created_at DESC, rowid DESC \
+                             LIMIT ?2\
+                         )",
+                        params![uid, max_sessions],
+                    )
+                    .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "清理旧会话失败"))?;
+                }
+
+                let login_roles = roles::roles(db, uid)
+                    .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "角色查询失败"))?;
+                let menus = roles::menu_permissions(&login_roles);
+                Ok(AuthUser {
+                    id: uid,
+                    username: uname,
+                    name,
+                    role,
+                    roles: login_roles,
+                    menus,
+                    must_change_password: must_change != 0,
+                })
+            })();
+
+            match tx {
+                Ok(u) => {
+                    if db.execute_batch("COMMIT").is_err() {
+                        let _ = db.execute_batch("ROLLBACK");
+                        return Err((StatusCode::INTERNAL_SERVER_ERROR, "创建会话失败"));
+                    }
+                    Ok(u)
+                }
+                Err(err) => {
+                    let _ = db.execute_batch("ROLLBACK");
+                    Err(err)
+                }
             }
-
-            db.execute(
-                "DELETE FROM auth_tokens WHERE expires_at <= ?1",
-                params![now],
-            )
-            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "创建会话失败"))?;
-            db.execute(
-                "INSERT INTO auth_tokens VALUES(?1, ?2, ?3, ?4)",
-                params![token_digest, uid, now, now + ttl],
-            )
-            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "创建会话失败"))?;
-
-            let login_roles = roles::roles(db, uid)
-                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "角色查询失败"))?;
-            let menus = roles::menu_permissions(&login_roles);
-            Ok(AuthUser {
-                id: uid,
-                username: uname,
-                name,
-                role,
-                roles: login_roles,
-                menus,
-                must_change_password: must_change != 0,
-            })
         })
         .await;
 
@@ -413,8 +448,8 @@ async fn change_password(
         return json_error(StatusCode::BAD_REQUEST, "新密码不能与账号相同");
     }
 
-    let current_owned = current.to_string();
-    let new_owned = new_password.to_string();
+    let current_owned = Zeroizing::new(current.to_string());
+    let new_owned = Zeroizing::new(new_password.to_string());
     let uid = user.id;
 
     let _permit = match state.security.crypto_semaphore.acquire().await {

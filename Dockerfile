@@ -37,6 +37,6 @@ EXPOSE 8443 8000
 VOLUME ["/data"]
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
-    CMD curl -kfsS https://127.0.0.1:8443/api/auth/public-key >/dev/null || exit 1
+    CMD curl -kfsS https://127.0.0.1:8443/healthz >/dev/null || exit 1
 
 ENTRYPOINT ["/app/entrypoint.sh"]

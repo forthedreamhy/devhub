@@ -603,6 +603,7 @@ dependencies = [
  "tower-http",
  "unicode-width",
  "url",
+ "zeroize",
  "zip",
 ]
 

@@ -44,6 +44,7 @@ pub struct AppState {
     pub db_path: PathBuf,
     pub static_root: PathBuf,
     pub login_key: Arc<RsaPrivateKey>,
+    pub login_public_key_b64: Arc<String>,
     pub pool: Arc<SqlitePool>,
     pub security: Arc<SecurityGuard>,
     pub static_cache: Arc<StaticCache>,
@@ -74,11 +75,14 @@ impl AppState {
     ) -> Self {
         let static_cache = Arc::new(StaticCache::load(&static_root, &config.base_path));
         let pool = Arc::new(SqlitePool::new(db_path.clone()));
+        let login_public_key_b64 =
+            Arc::new(crypto::spki_public_key_b64(&login_key).expect("encode RSA SPKI public key"));
         Self {
             config: Arc::new(config),
             db_path,
             static_root,
             login_key,
+            login_public_key_b64,
             pool,
             security: Arc::new(SecurityGuard::default()),
             static_cache,

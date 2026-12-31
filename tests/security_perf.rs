@@ -638,3 +638,229 @@ async fn n_plus_one_free_api_data_performance_with_200_tasks_and_50_bugs() {
     assert_eq!(av_body["total_count"], 10);
     assert!(av_elapsed < Duration::from_millis(200));
 }
+
+#[tokio::test]
+async fn healthz_works_root_and_base_path_without_creating_challenges() {
+    let env = Env::new(SecurityGuard::default());
+    let (status, headers, body) = env.json(Method::GET, "/healthz", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "ok");
+    assert_eq!(
+        headers.get("x-frame-options").and_then(|v| v.to_str().ok()),
+        Some("DENY")
+    );
+    assert!(headers.get("strict-transport-security").is_some());
+
+    // /healthz must never insert rows into credential_challenges
+    let challenge_count: i64 = env
+        .state
+        .connect()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM credential_challenges", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(challenge_count, 0);
+
+    // Also verify /healthz under a configured base_url path prefix
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("project.db");
+    let mut cfg = AppConfig {
+        base_path: "/devhub".to_string(),
+        ..Default::default()
+    };
+    cfg.login_encryption.private_key_file = dir.path().join("login.pem");
+    db::init_db(&db_path, &cfg).unwrap();
+    let state = AppState::with_key(
+        cfg,
+        db_path,
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        shared_key(),
+    );
+    let resp = build_router(state)
+        .oneshot(
+            Request::builder()
+                .uri("/devhub/healthz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let val: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(val["status"], "ok");
+}
+
+#[tokio::test]
+async fn per_user_active_session_cap_prunes_oldest_tokens() {
+    assert_eq!(RateLimitConfig::default().max_sessions_per_user, 20);
+
+    let env = Env::new(SecurityGuard::new(RateLimitConfig {
+        public_key_max_per_window: 100,
+        login_ip_max_per_window: 100,
+        max_sessions_per_user: 5,
+        ..Default::default()
+    }));
+
+    // Disable must_change_password on admin for clean token verification
+    env.state
+        .connect()
+        .unwrap()
+        .execute("UPDATE users SET must_change_password = 0 WHERE id = 1", [])
+        .unwrap();
+
+    let mut tokens = Vec::new();
+    for _ in 0..8 {
+        let env_body = env
+            .envelope(json!({ "username": "admin", "password": "admin" }))
+            .await;
+        let (st, _, res) = env
+            .json(Method::POST, "/api/login", None, Some(env_body))
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        tokens.push(res["token"].as_str().unwrap().to_string());
+    }
+
+    let stored_count: i64 = env
+        .state
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM auth_tokens WHERE user_id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored_count, 5);
+
+    // Oldest 3 sessions must be evicted (401), newest 5 must remain valid (200)
+    for old_tok in &tokens[..3] {
+        let (st, _, _) = env.json(Method::GET, "/api/me", Some(old_tok), None).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+    }
+    for fresh_tok in &tokens[3..] {
+        let (st, _, body) = env
+            .json(Method::GET, "/api/me", Some(fresh_tok), None)
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["user"]["username"], "admin");
+    }
+}
+
+#[tokio::test]
+async fn db_maintenance_purges_expired_rows_and_enables_mmap() {
+    let env = Env::new(SecurityGuard::default());
+    let now = auth::unix_now();
+    let conn = env.state.connect().unwrap();
+
+    let mmap_size: i64 = conn
+        .query_row("PRAGMA mmap_size", [], |r| r.get(0))
+        .unwrap();
+    assert!(mmap_size > 0, "expected positive SQLite mmap_size");
+
+    conn.execute(
+        "INSERT INTO auth_tokens VALUES('expired_tok', 1, ?1, ?2)",
+        params![now - 100, now - 10],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO auth_tokens VALUES('active_tok', 1, ?1, ?2)",
+        params![now, now + 3600],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO credential_challenges VALUES('expired_ch', ?1)",
+        params![now - 10],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO credential_challenges VALUES('active_ch', ?1)",
+        params![now + 120],
+    )
+    .unwrap();
+
+    let (purged_tokens, purged_challenges) = db::run_maintenance(&conn).unwrap();
+    assert_eq!(purged_tokens, 1);
+    assert_eq!(purged_challenges, 1);
+
+    let remaining_tokens: i64 = conn
+        .query_row("SELECT COUNT(*) FROM auth_tokens", [], |r| r.get(0))
+        .unwrap();
+    let remaining_challenges: i64 = conn
+        .query_row("SELECT COUNT(*) FROM credential_challenges", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(remaining_tokens, 1);
+    assert_eq!(remaining_challenges, 1);
+
+    db::checkpoint_truncate(&conn);
+}
+
+#[tokio::test]
+async fn batched_weekly_export_snapshot_and_cached_styles_across_20_reports() {
+    use devhub::weekly_export;
+
+    let env = Env::new(SecurityGuard::default());
+    let now = auth::unix_now();
+    let conn = env.state.connect().unwrap();
+
+    let pw = auth::password_hash("DevPass123!");
+    conn.execute(
+        "INSERT INTO users(username, name, role, password_hash, must_change_password) VALUES('dev_a', '张三', 'dev', ?1, 0)",
+        params![&pw],
+    )
+    .unwrap();
+    let dev_a = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO users(username, name, role, password_hash, must_change_password) VALUES('dev_b', '李四', 'dev', ?1, 0)",
+        params![&pw],
+    )
+    .unwrap();
+    let dev_b = conn.last_insert_rowid();
+
+    // Insert 20 weekly reports in reverse chronological order
+    let mut ids = Vec::new();
+    for i in (1..=20).rev() {
+        let week_start = format!("2026-01-{:02}", i);
+        let week_end = format!("2026-01-{:02}", i + 6);
+        conn.execute(
+            "INSERT INTO weekly_requests(title, week_start, week_end, due_at, note, created_by, created_at) \
+             VALUES(?1, ?2, ?3, ?4, '', 1, ?5)",
+            params![format!("第{i}周周报"), week_start, week_end, now + 3600, now],
+        )
+        .unwrap();
+        let rid = conn.last_insert_rowid();
+        ids.push(rid);
+        for (uid, text) in [
+            (dev_a, format!("张三第{i}周进展")),
+            (dev_b, format!("李四第{i}周进展")),
+        ] {
+            conn.execute(
+                "INSERT INTO weekly_entries(request_id, user_id, completed_work, next_plan, issues, read_at, submitted_at, updated_at, content) \
+                 VALUES(?1, ?2, '', '', '', ?3, ?3, ?3, ?4)",
+                params![rid, uid, now, text],
+            )
+            .unwrap();
+        }
+    }
+
+    let reports = weekly_export::snapshot(&conn, Some(&json!(ids))).unwrap();
+    assert_eq!(reports.len(), 20);
+    assert_eq!(reports[0].week_start, "2026-01-01");
+    assert_eq!(reports[19].week_start, "2026-01-20");
+    assert_eq!(reports[0].entries.len(), 2);
+
+    // Build twice to verify cached styles.xml produces identical valid OOXML zip archives
+    let xlsx1 = weekly_export::build(&reports).unwrap();
+    let xlsx2 = weekly_export::build(&reports).unwrap();
+    assert_eq!(xlsx1, xlsx2);
+    assert!(xlsx1.starts_with(b"PK\x03\x04"));
+
+    // Missing report returns NotFound
+    assert!(matches!(
+        weekly_export::snapshot(&conn, Some(&json!([ids[0], 999999]))),
+        Err(weekly_export::ExportError::NotFound(_))
+    ));
+}

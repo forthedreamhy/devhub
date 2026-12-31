@@ -104,7 +104,7 @@ struct BugPermissions {
 }
 
 fn members_typed(conn: &Connection, bug_id: i64) -> rusqlite::Result<Vec<MemberRow>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT u.id, u.name, u.role AS account_role, \
                 CASE WHEN a.role='developer' THEN '研发人员' ELSE '测试人员' END AS role, \
                 a.role AS assignment_role \
@@ -196,37 +196,33 @@ fn serialize_bug(
     user: &AuthUser,
 ) -> rusqlite::Result<Map<String, Value>> {
     let people = members_typed(conn, bug.id)?;
-    let image_count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM bug_images WHERE bug_id=?1",
-        params![bug.id],
-        |r| r.get(0),
-    )?;
+    let mut stmt = conn.prepare_cached("SELECT COUNT(*) FROM bug_images WHERE bug_id=?1")?;
+    let image_count: i64 = stmt.query_row(params![bug.id], |r| r.get(0))?;
     Ok(serialize_bug_with(bug, &people, image_count, user))
 }
 
 fn fetch_bug_row(conn: &Connection, bug_id: i64) -> rusqlite::Result<Option<BugRow>> {
-    conn.query_row(
+    let mut stmt = conn.prepare_cached(
         "SELECT id, project_id, module_id, title, description, severity, status, resolution, \
                 due_date, created_by, created_at, updated_at \
          FROM bugs WHERE id=?1",
-        params![bug_id],
-        |r| {
-            Ok(BugRow {
-                id: r.get(0)?,
-                project_id: r.get(1)?,
-                module_id: r.get(2)?,
-                title: r.get(3)?,
-                description: r.get(4)?,
-                severity: r.get(5)?,
-                status: r.get(6)?,
-                resolution: r.get(7)?,
-                due_date: r.get(8)?,
-                created_by: r.get(9)?,
-                created_at: r.get(10)?,
-                updated_at: r.get(11)?,
-            })
-        },
-    )
+    )?;
+    stmt.query_row(params![bug_id], |r| {
+        Ok(BugRow {
+            id: r.get(0)?,
+            project_id: r.get(1)?,
+            module_id: r.get(2)?,
+            title: r.get(3)?,
+            description: r.get(4)?,
+            severity: r.get(5)?,
+            status: r.get(6)?,
+            resolution: r.get(7)?,
+            due_date: r.get(8)?,
+            created_by: r.get(9)?,
+            created_at: r.get(10)?,
+            updated_at: r.get(11)?,
+        })
+    })
     .optional()
 }
 
@@ -896,8 +892,9 @@ pub fn detail(conn: &Connection, bug_id: i64, user: &AuthUser) -> rusqlite::Resu
     let mut bug = serialize_bug(conn, &row, user)?;
 
     let images: Vec<Value> = {
-        let mut stmt = conn
-            .prepare("SELECT id, name, mime, data FROM bug_images WHERE bug_id=?1 ORDER BY id")?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, name, mime, data FROM bug_images WHERE bug_id=?1 ORDER BY id",
+        )?;
         let rows = stmt
             .query_map(params![bug_id], |r| {
                 let id: i64 = r.get(0)?;
@@ -915,7 +912,7 @@ pub fn detail(conn: &Connection, bug_id: i64, user: &AuthUser) -> rusqlite::Resu
     };
 
     let events: Vec<Value> = {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT e.action, e.note, e.created_at, u.name \
              FROM bug_events e JOIN users u ON u.id=e.user_id \
              WHERE e.bug_id=?1 ORDER BY e.id DESC",
