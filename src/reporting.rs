@@ -308,11 +308,47 @@ fn summarize_request(
     map
 }
 
+fn active_items_by_request(
+    db: &Connection,
+    user_id: Option<i64>,
+) -> rusqlite::Result<HashMap<i64, Vec<Value>>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT i.request_id, i.task_id, i.user_id, i.submitted_update_id, i.submitted_at, \
+                t.title AS task_title, t.progress, u.name AS user_name, \
+                up.percent AS submitted_percent, up.note AS submitted_note \
+         FROM report_items i \
+         JOIN tasks t ON t.id=i.task_id JOIN users u ON u.id=i.user_id \
+         LEFT JOIN updates up ON up.id=i.submitted_update_id \
+         WHERE (?1 IS NULL OR i.user_id=?2) AND u.deleted_at IS NULL \
+         AND EXISTS(SELECT 1 FROM assignments a WHERE a.task_id=i.task_id AND a.user_id=i.user_id) \
+         ORDER BY i.request_id, u.id, t.id",
+    )?;
+    let mut grouped: HashMap<i64, Vec<Value>> = HashMap::new();
+    let mut rows = stmt.query(params![user_id, user_id])?;
+    while let Some(r) = rows.next()? {
+        let req_id: i64 = r.get(0)?;
+        let item = json!({
+            "request_id": req_id,
+            "task_id": r.get::<_, i64>(1)?,
+            "user_id": r.get::<_, i64>(2)?,
+            "submitted_update_id": r.get::<_, Option<i64>>(3)?,
+            "submitted_at": r.get::<_, Option<i64>>(4)?,
+            "task_title": r.get::<_, String>(5)?,
+            "progress": r.get::<_, i64>(6)?,
+            "user_name": r.get::<_, String>(7)?,
+            "submitted_percent": r.get::<_, Option<i64>>(8)?,
+            "submitted_note": r.get::<_, Option<String>>(9)?,
+        });
+        grouped.entry(req_id).or_default().push(item);
+    }
+    Ok(grouped)
+}
+
 pub fn data(db: &Connection, user: &AuthUser) -> rusqlite::Result<(Vec<Value>, Vec<Value>)> {
     let now = unix_now();
 
     let notif_rows: Vec<RequestRow> = {
-        let mut stmt = db.prepare(
+        let mut stmt = db.prepare_cached(
             "SELECT r.id, r.title, r.scope, r.project_id, r.scope_name, r.starts_at, r.due_at, \
                     r.note, r.created_by, r.created_at, n.read_at \
              FROM report_notifications n JOIN report_requests r ON r.id=n.request_id \
@@ -338,9 +374,15 @@ pub fn data(db: &Connection, user: &AuthUser) -> rusqlite::Result<(Vec<Value>, V
         rows
     };
 
+    let mut my_items = if notif_rows.is_empty() {
+        HashMap::new()
+    } else {
+        active_items_by_request(db, Some(user.id))?
+    };
+
     let mut notifications = Vec::with_capacity(notif_rows.len());
     for row in &notif_rows {
-        let items = active_items(db, row.id, Some(user.id))?;
+        let items = my_items.remove(&row.id).unwrap_or_default();
         let mut entry = summarize_request(row, &items, now, true);
         entry.insert("items".to_string(), Value::Array(items));
         notifications.push(Value::Object(entry));
@@ -349,7 +391,7 @@ pub fn data(db: &Connection, user: &AuthUser) -> rusqlite::Result<(Vec<Value>, V
     let mut requests = Vec::new();
     if user.can_view("project-management") {
         let req_rows: Vec<RequestRow> = {
-            let mut stmt = db.prepare(
+            let mut stmt = db.prepare_cached(
                 "SELECT id, title, scope, project_id, scope_name, starts_at, due_at, \
                         note, created_by, created_at \
                  FROM report_requests ORDER BY id DESC",
@@ -374,17 +416,30 @@ pub fn data(db: &Connection, user: &AuthUser) -> rusqlite::Result<(Vec<Value>, V
             rows
         };
 
-        for row in &req_rows {
-            let items = active_items(db, row.id, None)?;
-            let mut entry = summarize_request(row, &items, now, false);
-            let recipient_count: i64 = db.query_row(
-                "SELECT COUNT(*) FROM report_notifications n JOIN users u ON u.id=n.user_id \
-                 WHERE request_id=?1 AND u.deleted_at IS NULL",
-                params![row.id],
-                |r| r.get(0),
-            )?;
-            entry.insert("recipient_count".to_string(), json!(recipient_count));
-            requests.push(Value::Object(entry));
+        if !req_rows.is_empty() {
+            let all_items = active_items_by_request(db, None)?;
+            let recipient_counts: HashMap<i64, i64> = {
+                let mut stmt = db.prepare_cached(
+                    "SELECT n.request_id, COUNT(*) \
+                     FROM report_notifications n JOIN users u ON u.id=n.user_id \
+                     WHERE u.deleted_at IS NULL GROUP BY n.request_id",
+                )?;
+                let mut counts = HashMap::new();
+                let mut rows = stmt.query([])?;
+                while let Some(r) = rows.next()? {
+                    counts.insert(r.get::<_, i64>(0)?, r.get::<_, i64>(1)?);
+                }
+                counts
+            };
+
+            requests.reserve(req_rows.len());
+            for row in &req_rows {
+                let items = all_items.get(&row.id).map(Vec::as_slice).unwrap_or(&[]);
+                let mut entry = summarize_request(row, items, now, false);
+                let recipient_count = recipient_counts.get(&row.id).copied().unwrap_or(0);
+                entry.insert("recipient_count".to_string(), json!(recipient_count));
+                requests.push(Value::Object(entry));
+            }
         }
     }
 
@@ -521,4 +576,77 @@ pub fn task_reminders(
                 })
         })
         .collect())
+}
+
+/// Batch-load pending report reminders for all tasks in a single SQL query.
+pub fn task_reminders_batch(
+    db: &Connection,
+    user: &AuthUser,
+    maintained_map: &HashMap<i64, Option<String>>,
+) -> rusqlite::Result<HashMap<i64, Vec<Value>>> {
+    let now = unix_now();
+    let is_admin = i64::from(user.has_role("admin"));
+
+    let mut stmt = db.prepare_cached(
+        "SELECT DISTINCT i.task_id, r.id, r.title, r.created_at, r.starts_at, r.due_at, u.name, i.user_id \
+         FROM report_items i JOIN report_requests r ON r.id=i.request_id \
+         JOIN users u ON u.id=i.user_id \
+         WHERE i.submitted_at IS NULL AND u.deleted_at IS NULL \
+         AND (?1=1 OR i.user_id=?2) \
+         AND EXISTS(SELECT 1 FROM assignments a WHERE a.task_id=i.task_id AND a.user_id=i.user_id) \
+         ORDER BY i.task_id, r.id DESC, u.id",
+    )?;
+
+    #[allow(clippy::type_complexity)]
+    let mut by_task: HashMap<
+        i64,
+        (Vec<i64>, HashMap<i64, (String, i64, i64, i64, Vec<String>)>),
+    > = HashMap::new();
+
+    let mut rows = stmt.query(params![is_admin, user.id])?;
+    while let Some(r) = rows.next()? {
+        let tid: i64 = r.get(0)?;
+        let rid: i64 = r.get(1)?;
+        let title: String = r.get(2)?;
+        let created_at: i64 = r.get(3)?;
+        let starts_at: i64 = r.get(4)?;
+        let due_at: i64 = r.get(5)?;
+        let name: String = r.get(6)?;
+
+        let (order, grouped) = by_task.entry(tid).or_default();
+        let entry = grouped.entry(rid).or_insert_with(|| {
+            order.push(rid);
+            (title, created_at, starts_at, due_at, Vec::new())
+        });
+        entry.4.push(name);
+    }
+
+    let mut out = HashMap::with_capacity(by_task.len());
+    for (tid, (order, mut grouped)) in by_task {
+        let maintained = maintained_map
+            .get(&tid)
+            .and_then(|o| o.as_deref())
+            .and_then(parse_maintained_timestamp);
+        let list: Vec<Value> = order
+            .into_iter()
+            .filter_map(|rid| {
+                grouped.remove(&rid).map(
+                    |(title, published_at, starts_at, due_at, pending_names)| {
+                        json!({
+                            "request_id": rid,
+                            "title": title,
+                            "published_at": published_at,
+                            "starts_at": starts_at,
+                            "due_at": due_at,
+                            "overdue": now > due_at,
+                            "maintenance_stale": maintained.is_none_or(|m| m < published_at),
+                            "pending_names": pending_names,
+                        })
+                    },
+                )
+            })
+            .collect();
+        out.insert(tid, list);
+    }
+    Ok(out)
 }

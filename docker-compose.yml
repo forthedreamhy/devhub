@@ -6,11 +6,20 @@ services:
     image: devhub:latest
     container_name: devhub
     restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "8443:8443"
       - "8000:8000"
     environment:
       TZ: Asia/Shanghai
+      # Optional: set a strong initial admin password on first startup instead of default username
+      # DEVHUB_BOOTSTRAP_PASSWORD: "ChangeMe#2026!"
     volumes:
       - devhub_data:/data
 

@@ -20,6 +20,7 @@ function element() {
     focus() {}, addEventListener() {}, setAttribute(key, value) { this[key] = value; },
     removeAttribute(key) { delete this[key]; },
     closest() { return null; }, matches() { return false; }, remove() {}, insertAdjacentElement() {},
+    append() {}, replaceChildren() {},
     querySelector() { return this.button || (this.button = element()); },
     querySelectorAll() { return []; },
     getBoundingClientRect() { return {left: 10, bottom: 50}; },
@@ -36,7 +37,7 @@ const context = vm.createContext({
   MutationObserver: class { observe() {} disconnect() {} },
   requestAnimationFrame(cb) { cb(); return 1; },
   FormData: class { constructor(target) { this.data = target.data || {}; } get(key) { return this.data[key] ?? null; } getAll(key) { return this.data[key] || []; } },
-  setTimeout() {return 1;}, clearTimeout() {}, setInterval(){return 1;}, clearInterval(){}, localStorage:{data:new Map(),getItem(key){return this.data.get(key)||null},setItem(key,value){this.data.set(key,String(value))}}, sessionStorage:{data:new Map(),getItem(key){return this.data.get(key)||null},setItem(key,value){this.data.set(key,String(value))},removeItem(key){this.data.delete(key)}}, location: {hash: ''},
+  setTimeout() {return 1;}, clearTimeout() {}, setInterval(){return 1;}, clearInterval(){}, localStorage:{data:new Map(),getItem(key){return this.data.get(key)||null},setItem(key,value){this.data.set(key,String(value))}}, sessionStorage:{data:new Map(),get length(){return this.data.size},key(i){return Array.from(this.data.keys())[i]??null},getItem(key){return this.data.get(key)||null},setItem(key,value){this.data.set(key,String(value))},removeItem(key){this.data.delete(key)}}, location: {hash: ''},
   window: {innerWidth: 1000, innerHeight: 700, addEventListener() {}},
   document: {
     body:element(),
@@ -445,4 +446,67 @@ console.log('PASS: dropdown multiselect/search, X-only modal dismissal, weekly d
   assert.equal(progressRequest.url,'/api/tasks/101/updates');assert.equal(progressRequest.body.percent,100);
   assert.equal(get('modal').style.display,'none');
   console.log('PASS: ten shared menus for every nonadmin role, admin-only actions and 100% completion shortcut with explicit submission.');
+
+  // Wave 2 UX: password visibility toggle, draft restore/clear, sliding refresh, lightweight polling, '/' shortcut
+  get('password').type='password';
+  const pwBtn=Object.assign(element(),{dataset:{pwTarget:'password'}});
+  context.pwBtn=pwBtn;
+  vm.runInContext('togglePasswordVisibility(pwBtn)',context);
+  assert.equal(get('password').type,'text');
+  assert.equal(pwBtn.textContent,'隐藏');
+  assert.equal(pwBtn['aria-pressed'],'true');
+  vm.runInContext('togglePasswordVisibility(pwBtn)',context);
+  assert.equal(get('password').type,'password');
+  assert.equal(pwBtn.textContent,'显示');
+  assert.equal(pwBtn['aria-pressed'],'false');
+
+  // Draft auto-save restore in weekly report and clearAllDrafts on logout/showLogin
+  vm.runInContext("state.user={id:2,name:'张三',role:'dev'};state.weekly_notifications=[{id:88,title:'第10周周报',due_at:Math.floor(Date.now()/1000)+3600,content:''}];saveDraft('weekly.88','未提交的周报草稿');",context);
+  context.fetch=async()=>({ok:true,json:async()=>({ok:true})});
+  vm.runInContext('load=async()=>{}',context);
+  await vm.runInContext('fillWeekly(88)',context);
+  assert(get('modalbody').innerHTML.includes('未提交的周报草稿'));
+  assert(get('modalbody').innerHTML.includes('已恢复上次未提交草稿'));
+  context.document.createElement = () => element();
+  vm.runInContext("saveDraft('bug.new', JSON.stringify({title:'草稿缺陷',description:'草稿复现步骤'}));state.bug_projects=[{id:1,name:'项目甲'}];state.bug_modules=[];state.bug_users=[{id:2,name:'张三',role:'dev'}];",context);
+  vm.runInContext("openBugForm(null,false)",context);
+  assert(get('modalbody').innerHTML.includes('草稿缺陷'));
+  assert(get('modalbody').innerHTML.includes('草稿复现步骤'));
+  assert(get('modalbody').innerHTML.includes('已恢复上次未提交草稿'));
+
+  // Sliding session refresh calls /api/auth/refresh when remaining lifetime enters renewal window
+  let refreshCalled=null;
+  const nowSec=Math.floor(Date.now()/1000);
+  context.fetch=async(url,options)=>{refreshCalled={url,method:options.method,auth:options.headers.Authorization};return {ok:true,json:async()=>({ok:true,expires_in:7200,expires_at:nowSec+7200})}};
+  vm.runInContext(`expiredPrompt=false;lastRefreshAttempt=0;refreshingToken=false;state.user={id:2,name:'张三',role:'dev',must_change_password:false};saveAuth({token:'sliding-tok',expires_in:7200,expires_at:${nowSec+300}});`,context);
+  await vm.runInContext('maybeRefreshSession()',context);
+  assert.equal(refreshCalled.url,'/api/auth/refresh');
+  assert.equal(refreshCalled.method,'POST');
+  assert.equal(refreshCalled.auth,'Bearer sliding-tok');
+  assert(vm.runInContext('tokenExpiresAt',context)>=nowSec+7190);
+
+  // Lightweight notification polling targets /api/notifications (not /api/data)
+  let polledIntervalFn=null,polledUrl=null;
+  context.setInterval=fn=>{polledIntervalFn=fn;return 99};
+  context.fetch=async url=>{polledUrl=url;return {ok:true,json:async()=>({notifications:[{id:99,title:'新通知',scope_name:'全部',starts_at:0,due_at:nowSec+3600,status:'汇报中',note:'',read_at:null,pending_count:1,submitted_count:0,required_count:1,overdue_count:0,items:[]}],report_requests:[],weekly_notifications:[],weekly_requests:[]})}};
+  vm.runInContext("notificationTimer=null;state.notifications=[];state.weekly_notifications=[];$('modal').style.display='none';startNotificationPolling()",context);
+  assert(typeof polledIntervalFn==='function');
+  await polledIntervalFn();
+  assert.equal(polledUrl,'/api/notifications');
+  assert.equal(get('unreadBadge').textContent,1);
+
+  // '/' shortcut focuses active view search input while Escape still never closes edit modal
+  let searchFocused=false;
+  get('bugSearch').focus=()=>{searchFocused=true};
+  get('app').style.display='block';
+  get('modal').style.display='none';
+  context.document.body.dataset.view='bugs';
+  for(const handler of documentHandlers.get('keydown')||[])handler({key:'/',target:{tagName:'BODY'},preventDefault(){}});
+  assert(searchFocused);
+
+  // Logout / showLogin clears all local drafts for multi-user shared workstation safety
+  vm.runInContext('showLogin()',context);
+  assert.equal(vm.runInContext("readDraft('weekly.88')",context),null);
+  assert.equal(vm.runInContext("readDraft('bug.new')",context),null);
+  console.log('PASS: Wave 2 UX (password visibility toggle, draft auto-save/clear, sliding token refresh, lightweight /api/notifications polling, and / search shortcut).');
 })().catch(error=>{console.error(error);process.exitCode=1});

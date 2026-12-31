@@ -88,11 +88,23 @@ pub fn load_private_key(path: &Path) -> Result<RsaPrivateKey, String> {
     Ok(key)
 }
 
+pub const CHALLENGE_LIMIT_ERR: &str = "CHALLENGE_LIMIT_EXCEEDED";
+
 /// Issue a one-use challenge paired with the server's SPKI DER public key (Base64).
 pub fn create_challenge(
     db: &Connection,
     private_key: &RsaPrivateKey,
     challenge_ttl_seconds: i64,
+) -> Result<ChallengeResponse, String> {
+    create_challenge_bounded(db, private_key, challenge_ttl_seconds, 2000)
+}
+
+/// Issue a one-use challenge while bounding maximum unexpired rows in `credential_challenges`.
+pub fn create_challenge_bounded(
+    db: &Connection,
+    private_key: &RsaPrivateKey,
+    challenge_ttl_seconds: i64,
+    max_active_challenges: i64,
 ) -> Result<ChallengeResponse, String> {
     let mut raw_id = [0u8; 32];
     OsRng.fill_bytes(&mut raw_id);
@@ -104,6 +116,16 @@ pub fn create_challenge(
         params![now],
     )
     .map_err(|e| e.to_string())?;
+
+    let active_count: i64 = db
+        .query_row("SELECT COUNT(*) FROM credential_challenges", [], |r| {
+            r.get(0)
+        })
+        .map_err(|e| e.to_string())?;
+    if active_count >= max_active_challenges {
+        return Err(CHALLENGE_LIMIT_ERR.to_string());
+    }
+
     db.execute(
         "INSERT INTO credential_challenges VALUES(?1, ?2)",
         params![&challenge_id, now + challenge_ttl_seconds],

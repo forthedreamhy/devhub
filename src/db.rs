@@ -1,22 +1,92 @@
-//! SQLite connection setup, schema initialization, and idempotent legacy migrations
-//! (port of `server.py` database layer).
+//! SQLite WAL connection pool, schema initialization, performance indexes,
+//! and idempotent legacy migrations (port of `server.py` database layer).
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::ops::{Deref, DerefMut};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use chrono::Local;
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::auth::{password_hash, unix_now};
 use crate::config::{username_regex, AppConfig};
-use crate::{crypto, defects, reporting, roles, weekly};
+use crate::{crypto, defects, password_policy, reporting, roles, weekly};
 
-/// Open a SQLite connection with `PRAGMA foreign_keys = ON` and a 5s busy timeout.
+const MAX_IDLE_CONNS: usize = 16;
+
+/// Open a SQLite connection tuned for WAL concurrency, foreign keys, and 16 MiB page cache.
 pub fn connect(path: &Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.pragma_update(None, "busy_timeout", 5000)?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.pragma_update(None, "cache_size", -16000)?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
     Ok(conn)
+}
+
+/// Lightweight, zero-overhead RAII SQLite connection pool reusing open handles & prepared statements.
+#[derive(Debug)]
+pub struct SqlitePool {
+    path: PathBuf,
+    idle: Mutex<Vec<Connection>>,
+}
+
+impl SqlitePool {
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            idle: Mutex::new(Vec::with_capacity(MAX_IDLE_CONNS)),
+        }
+    }
+
+    pub fn get(&self) -> rusqlite::Result<PooledConnection<'_>> {
+        let reused = self.idle.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        let conn = match reused {
+            Some(c) => c,
+            None => connect(&self.path)?,
+        };
+        Ok(PooledConnection {
+            pool: self,
+            conn: Some(conn),
+        })
+    }
+}
+
+/// RAII handle returning a SQLite connection to [`SqlitePool`] on drop.
+pub struct PooledConnection<'a> {
+    pool: &'a SqlitePool,
+    conn: Option<Connection>,
+}
+
+impl Deref for PooledConnection<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        self.conn.as_ref().expect("pooled connection present")
+    }
+}
+
+impl DerefMut for PooledConnection<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.conn.as_mut().expect("pooled connection present")
+    }
+}
+
+impl Drop for PooledConnection<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            // Ensure no uncommitted transaction leaks into a future borrower.
+            if !conn.is_autocommit() {
+                let _ = conn.execute_batch("ROLLBACK");
+            }
+            let mut idle = self.pool.idle.lock().unwrap_or_else(|e| e.into_inner());
+            if idle.len() < MAX_IDLE_CONNS {
+                idle.push(conn);
+            }
+        }
+    }
 }
 
 /// Format local wall-clock timestamp with seconds precision (`YYYY-MM-DDTHH:MM:SS`),
@@ -39,10 +109,33 @@ fn table_columns(db: &Connection, table: &str) -> rusqlite::Result<HashSet<Strin
     Ok(cols)
 }
 
-/// Initialize the SQLite schema and run all idempotent legacy upgrades (port of `server.py::init_db`).
+#[cfg(unix)]
+fn tighten_db_permissions(path: &Path) {
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+
+    for suffix in ["", "-wal", "-shm"] {
+        let candidate = if suffix.is_empty() {
+            path.to_path_buf()
+        } else {
+            PathBuf::from(format!("{}{}", path.display(), suffix))
+        };
+        if candidate.exists() {
+            let _ = fs::set_permissions(&candidate, Permissions::from_mode(0o600));
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn tighten_db_permissions(_path: &Path) {}
+
+/// Initialize the SQLite schema, WAL mode, performance indexes, and idempotent legacy upgrades.
 pub fn init_db(path: &Path, config: &AppConfig) -> Result<(), String> {
     let db = connect(path).map_err(|e| format!("Failed to open SQLite database: {e}"))?;
-    init_db_conn(&db, config)
+    let _ = db.pragma_update(None, "journal_mode", "WAL");
+    init_db_conn(&db, config)?;
+    tighten_db_permissions(path);
+    Ok(())
 }
 
 /// Run idempotent schema initialization and migrations on an open connection.
@@ -124,9 +217,17 @@ pub fn init_db_conn(db: &Connection, config: &AppConfig) -> Result<(), String> {
         if name.trim().is_empty() || name.chars().count() > 50 {
             return Err("bootstrap_admin.name 无效".to_string());
         }
+        let initial_password = match std::env::var("DEVHUB_BOOTSTRAP_PASSWORD") {
+            Ok(pw) if !pw.is_empty() => {
+                password_policy::validate(&pw)
+                    .map_err(|msg| format!("DEVHUB_BOOTSTRAP_PASSWORD invalid: {msg}"))?;
+                pw
+            }
+            _ => username.to_string(),
+        };
         db.execute(
             "INSERT INTO users(username,name,role,password_hash,must_change_password) VALUES(?1,?2,'admin',?3,1)",
-            params![username, name, password_hash(username)],
+            params![username, name, password_hash(&initial_password)],
         )
         .map_err(|e| e.to_string())?;
     }
@@ -207,6 +308,20 @@ pub fn init_db_conn(db: &Connection, config: &AppConfig) -> Result<(), String> {
     weekly::init_schema(db).map_err(|e| format!("weekly schema failed: {e}"))?;
     crypto::init_schema(db).map_err(|e| format!("crypto schema failed: {e}"))?;
     defects::init_schema(db).map_err(|e| format!("defects schema failed: {e}"))?;
+
+    // Composite performance indexes for hot foreign keys and ORDER BY paths.
+    db.execute_batch(
+        "CREATE INDEX IF NOT EXISTS tasks_project_id ON tasks(project_id);\
+         CREATE INDEX IF NOT EXISTS tasks_module_id ON tasks(module_id);\
+         CREATE INDEX IF NOT EXISTS assignments_user_task ON assignments(user_id, task_id);\
+         CREATE INDEX IF NOT EXISTS updates_task_order ON updates(task_id, update_date DESC, id DESC);\
+         CREATE INDEX IF NOT EXISTS updates_task_latest ON updates(task_id, created_at DESC, id DESC);\
+         CREATE INDEX IF NOT EXISTS report_items_task_user ON report_items(task_id, user_id, submitted_at);\
+         CREATE INDEX IF NOT EXISTS bug_images_bug_id ON bug_images(bug_id, id);\
+         CREATE INDEX IF NOT EXISTS bug_events_bug_id ON bug_events(bug_id, id DESC);",
+    )
+    .map_err(|e| format!("Performance index creation failed: {e}"))?;
+
     Ok(())
 }
 

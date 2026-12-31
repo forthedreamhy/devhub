@@ -1,26 +1,58 @@
 //! HTTP router assembly, `base_url` path normalization, authentication helpers,
-//! and security response headers.
+//! security response headers, rate-limit responses, and HTTP compression.
 
 pub mod redirect;
 pub mod routes;
 pub mod static_files;
 
+use std::net::SocketAddr;
+
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, State};
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, WWW_AUTHENTICATE};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
+use axum::http::header::{
+    CACHE_CONTROL, CONTENT_TYPE, REFERRER_POLICY, RETRY_AFTER, STRICT_TRANSPORT_SECURITY,
+    WWW_AUTHENTICATE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+};
+use axum::http::{Extensions, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
+use tower_http::compression::CompressionLayer;
 
 use crate::auth::{self, AuthUser};
 use crate::AppState;
 
-/// Maximum request body size (40 MiB to accommodate up to 5 base64-encoded 5 MiB bug images).
-const MAX_BODY_BYTES: usize = 40 * 1024 * 1024;
+/// Default maximum request body size (256 KiB) for regular JSON endpoints.
+/// Auth routes override to 64 KiB; bug creation/update overrides to 40 MiB for image uploads.
+pub const DEFAULT_BODY_BYTES: usize = 256 * 1024;
+pub const AUTH_BODY_BYTES: usize = 64 * 1024;
+pub const BUG_UPLOAD_BODY_BYTES: usize = 40 * 1024 * 1024;
 
-static X_CONTENT_TYPE_OPTIONS: HeaderName = HeaderName::from_static("x-content-type-options");
+static PERMISSIONS_POLICY: HeaderName = HeaderName::from_static("permissions-policy");
+
+/// Attach defense-in-depth HTTP security headers to all HTTPS responses.
+pub fn apply_security_headers(headers: &mut HeaderMap) {
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    headers.insert(
+        PERMISSIONS_POLICY.clone(),
+        HeaderValue::from_static("camera=(), microphone=(), geolocation=(), payment=()"),
+    );
+    headers.insert(
+        STRICT_TRANSPORT_SECURITY,
+        HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+    );
+}
+
+/// Safely extract peer IP from Axum's `ConnectInfo<SocketAddr>` extension (falling back to `"local"` in unit tests).
+pub fn client_ip(extensions: &Extensions) -> String {
+    extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip().to_string())
+        .unwrap_or_else(|| "local".to_string())
+}
 
 /// Strip configured `base_path` prefix if present (port of `server.py::app_path`).
 pub fn app_path<'a>(raw_path: &'a str, base_path: &str) -> &'a str {
@@ -48,10 +80,7 @@ pub fn json_response<T: Serialize>(status: StatusCode, payload: &T) -> Response 
         HeaderValue::from_static("application/json; charset=utf-8"),
     );
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    headers.insert(
-        X_CONTENT_TYPE_OPTIONS.clone(),
-        HeaderValue::from_static("nosniff"),
-    );
+    apply_security_headers(headers);
     if status == StatusCode::UNAUTHORIZED {
         headers.insert(
             WWW_AUTHENTICATE,
@@ -67,6 +96,20 @@ pub fn json_ok<T: Serialize>(payload: &T) -> Response {
 
 pub fn json_error(status: StatusCode, msg: impl AsRef<str>) -> Response {
     json_response(status, &json!({ "error": msg.as_ref() }))
+}
+
+pub fn json_rate_limited(retry_after_secs: u64, msg: impl AsRef<str>) -> Response {
+    let mut resp = json_response(
+        StatusCode::TOO_MANY_REQUESTS,
+        &json!({
+            "error": msg.as_ref(),
+            "retry_after": retry_after_secs,
+        }),
+    );
+    if let Ok(val) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+        resp.headers_mut().insert(RETRY_AFTER, val);
+    }
+    resp
 }
 
 pub fn password_change_required(user: &AuthUser) -> Response {
@@ -137,7 +180,8 @@ async fn fallback_handler(State(state): State<AppState>, headers: HeaderMap) -> 
     }
 }
 
-/// Assemble the main DevHub Axum router with `base_url` prefix support and security headers.
+/// Assemble the main DevHub Axum router with `base_url` prefix support, per-route body limits,
+/// HTTP compression (`gzip` + `br`), and defense-in-depth security headers.
 pub fn router(state: AppState) -> Router {
     let base_path = state.config.base_path.clone();
 
@@ -160,6 +204,7 @@ pub fn router(state: AppState) -> Router {
     };
 
     mounted
-        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(DefaultBodyLimit::max(DEFAULT_BODY_BYTES))
+        .layer(CompressionLayer::new())
         .with_state(state)
 }

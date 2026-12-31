@@ -196,3 +196,28 @@ pub fn revoke_sessions(
     }
     Ok(())
 }
+
+/// Perform a dummy scrypt verification matching real cost to prevent username enumeration via timing.
+pub fn dummy_scrypt_verify(password: &str) {
+    static DUMMY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let hash = DUMMY
+        .get_or_init(|| password_hash_with_salt("devhub-dummy-timing-equalizer", &[0x5au8; 16]));
+    let _ = password_matches(password, hash);
+}
+
+/// Extend an active token's absolute expiration (sliding renewal for active sessions).
+pub fn refresh_session(db: &Connection, token: &str, ttl: i64) -> rusqlite::Result<Option<i64>> {
+    let now = unix_now();
+    let new_expires_at = now + ttl;
+    let changed = db.execute(
+        "UPDATE auth_tokens SET expires_at = ?1 \
+         WHERE token_hash = ?2 AND expires_at > ?3 \
+         AND EXISTS(SELECT 1 FROM users u WHERE u.id = auth_tokens.user_id AND u.deleted_at IS NULL)",
+        params![new_expires_at, token_hash(token), now],
+    )?;
+    if changed > 0 {
+        Ok(Some(new_expires_at))
+    } else {
+        Ok(None)
+    }
+}

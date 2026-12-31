@@ -39,64 +39,69 @@ pub fn data(
         rows
     };
 
+    let mut tasks_by_dev: std::collections::HashMap<i64, Vec<Value>> =
+        std::collections::HashMap::new();
+    if !devs.is_empty() {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT DISTINCT a.user_id, t.id, t.title, t.start_date, t.end_date, t.progress, p.name AS project_name \
+                 FROM tasks t JOIN assignments a ON a.task_id=t.id JOIN projects p ON p.id=t.project_id \
+                 WHERE a.role='开发人' AND t.status<>'已完成' AND t.progress<100 \
+                 AND t.start_date<=?1 AND (t.end_date>=?2 OR (t.end_date<?3 AND ?4>=?5)) \
+                 ORDER BY a.user_id, t.start_date, t.id",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt
+            .query(params![end, start, &today, end, &today])
+            .map_err(|e| e.to_string())?;
+        while let Some(r) = rows.next().map_err(|e| e.to_string())? {
+            let uid: i64 = r.get(0).map_err(|e| e.to_string())?;
+            let item = json!({
+                "id": r.get::<_, i64>(1).map_err(|e| e.to_string())?,
+                "title": r.get::<_, String>(2).map_err(|e| e.to_string())?,
+                "start_date": r.get::<_, String>(3).map_err(|e| e.to_string())?,
+                "end_date": r.get::<_, String>(4).map_err(|e| e.to_string())?,
+                "progress": r.get::<_, i64>(5).map_err(|e| e.to_string())?,
+                "project_name": r.get::<_, String>(6).map_err(|e| e.to_string())?,
+            });
+            tasks_by_dev.entry(uid).or_default().push(item);
+        }
+    }
+
+    let mut bugs_by_dev: std::collections::HashMap<i64, Vec<Value>> =
+        std::collections::HashMap::new();
+    if include_bugs && !devs.is_empty() {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT DISTINCT a.user_id, b.id, b.title, b.status, b.created_at, b.due_date, p.name AS project_name \
+                 FROM bugs b JOIN bug_assignees a ON a.bug_id=b.id JOIN projects p ON p.id=b.project_id \
+                 WHERE a.role='developer' AND b.status IN ('待处理','处理中') \
+                 AND substr(b.created_at,1,10)<=?1 \
+                 AND (b.due_date IS NULL OR b.due_date>=?2 OR (b.due_date<?3 AND ?4>=?5)) \
+                 ORDER BY a.user_id, b.id",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt
+            .query(params![end, start, &today, end, &today])
+            .map_err(|e| e.to_string())?;
+        while let Some(r) = rows.next().map_err(|e| e.to_string())? {
+            let uid: i64 = r.get(0).map_err(|e| e.to_string())?;
+            let item = json!({
+                "id": r.get::<_, i64>(1).map_err(|e| e.to_string())?,
+                "title": r.get::<_, String>(2).map_err(|e| e.to_string())?,
+                "status": r.get::<_, String>(3).map_err(|e| e.to_string())?,
+                "created_at": r.get::<_, String>(4).map_err(|e| e.to_string())?,
+                "due_date": r.get::<_, Option<String>>(5).map_err(|e| e.to_string())?,
+                "project_name": r.get::<_, String>(6).map_err(|e| e.to_string())?,
+            });
+            bugs_by_dev.entry(uid).or_default().push(item);
+        }
+    }
+
     let mut all_rows: Vec<(bool, Value)> = Vec::with_capacity(devs.len());
     for (uid, name, username) in devs {
-        let tasks: Vec<Value> = {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT DISTINCT t.id, t.title, t.start_date, t.end_date, t.progress, p.name AS project_name \
-                     FROM tasks t JOIN assignments a ON a.task_id=t.id JOIN projects p ON p.id=t.project_id \
-                     WHERE a.user_id=?1 AND a.role='开发人' AND t.status<>'已完成' AND t.progress<100 \
-                     AND t.start_date<=?2 AND (t.end_date>=?3 OR (t.end_date<?4 AND ?5>=?6)) \
-                     ORDER BY t.start_date, t.id",
-                )
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map(params![uid, end, start, &today, end, &today], |r| {
-                    Ok(json!({
-                        "id": r.get::<_, i64>(0)?,
-                        "title": r.get::<_, String>(1)?,
-                        "start_date": r.get::<_, String>(2)?,
-                        "end_date": r.get::<_, String>(3)?,
-                        "progress": r.get::<_, i64>(4)?,
-                        "project_name": r.get::<_, String>(5)?,
-                    }))
-                })
-                .map_err(|e| e.to_string())?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| e.to_string())?;
-            rows
-        };
-
-        let bugs: Vec<Value> = if include_bugs {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT DISTINCT b.id, b.title, b.status, b.created_at, b.due_date, p.name AS project_name \
-                     FROM bugs b JOIN bug_assignees a ON a.bug_id=b.id JOIN projects p ON p.id=b.project_id \
-                     WHERE a.user_id=?1 AND a.role='developer' AND b.status IN ('待处理','处理中') \
-                     AND substr(b.created_at,1,10)<=?2 \
-                     AND (b.due_date IS NULL OR b.due_date>=?3 OR (b.due_date<?4 AND ?5>=?6)) \
-                     ORDER BY b.id",
-                )
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map(params![uid, end, start, &today, end, &today], |r| {
-                    Ok(json!({
-                        "id": r.get::<_, i64>(0)?,
-                        "title": r.get::<_, String>(1)?,
-                        "status": r.get::<_, String>(2)?,
-                        "created_at": r.get::<_, String>(3)?,
-                        "due_date": r.get::<_, Option<String>>(4)?,
-                        "project_name": r.get::<_, String>(5)?,
-                    }))
-                })
-                .map_err(|e| e.to_string())?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| e.to_string())?;
-            rows
-        } else {
-            Vec::new()
-        };
+        let tasks = tasks_by_dev.remove(&uid).unwrap_or_default();
+        let bugs = bugs_by_dev.remove(&uid).unwrap_or_default();
 
         let unplanned_bug_count = bugs
             .iter()

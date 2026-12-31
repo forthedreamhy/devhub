@@ -18,24 +18,29 @@ async fn list_notifications(State(state): State<AppState>, headers: HeaderMap) -
         Ok(u) => u,
         Err(resp) => return resp,
     };
-    let Ok(conn) = state.connect() else {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "数据库连接失败");
-    };
-    let Ok((notifications, report_requests)) = reporting::data(&conn, &user) else {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "查询通知失败");
-    };
-    let Ok((weekly_notifications, weekly_requests)) = weekly::data(&conn, &user) else {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "查询周报通知失败");
-    };
-    let mut map = Map::new();
-    map.insert("notifications".into(), Value::Array(notifications));
-    map.insert("report_requests".into(), Value::Array(report_requests));
-    map.insert(
-        "weekly_notifications".into(),
-        Value::Array(weekly_notifications),
-    );
-    map.insert("weekly_requests".into(), Value::Array(weekly_requests));
-    json_ok(&Value::Object(map))
+    let res = state
+        .run_db(move |conn| -> Result<Value, &'static str> {
+            let (notifications, report_requests) =
+                reporting::data(conn, &user).map_err(|_| "查询通知失败")?;
+            let (weekly_notifications, weekly_requests) =
+                weekly::data(conn, &user).map_err(|_| "查询周报通知失败")?;
+            let mut map = Map::new();
+            map.insert("notifications".into(), Value::Array(notifications));
+            map.insert("report_requests".into(), Value::Array(report_requests));
+            map.insert(
+                "weekly_notifications".into(),
+                Value::Array(weekly_notifications),
+            );
+            map.insert("weekly_requests".into(), Value::Array(weekly_requests));
+            Ok(Value::Object(map))
+        })
+        .await;
+
+    match res {
+        Ok(Ok(val)) => json_ok(&val),
+        Ok(Err(msg)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, msg),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "数据库连接失败"),
+    }
 }
 
 async fn report_detail(

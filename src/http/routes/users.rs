@@ -1,8 +1,10 @@
 //! Account management routes (`/api/users`, `/api/users/{id}`, `/api/users/{id}/delete`).
 
+use std::sync::Arc;
+
 use axum::body::Bytes;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{Extensions, HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::routing::{get, post};
 use axum::Router;
@@ -10,8 +12,8 @@ use rusqlite::{params, ErrorCode, OptionalExtension};
 use serde_json::{json, Map, Value};
 
 use crate::config::username_regex;
-use crate::http::{bearer_token, json_error, json_ok, parse_body_map, require_user};
-use crate::{auth, crypto, db, password_policy, roles, AppState};
+use crate::http::{bearer_token, client_ip, json_error, json_ok, parse_body_map, require_user};
+use crate::{auth, crypto, db, password_policy, roles, security, AppState};
 
 fn is_truthy_plaintext_password(body: &Map<String, Value>) -> bool {
     match body.get("password") {
@@ -40,48 +42,50 @@ async fn list_users(State(state): State<AppState>, headers: HeaderMap) -> Respon
     if !user.has_role("admin") {
         return json_error(StatusCode::FORBIDDEN, "只有管理员可以管理账号");
     }
-    let Ok(conn) = state.connect() else {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "数据库连接失败");
-    };
-    let rows: Result<Vec<(i64, String, String, String)>, _> = (|| {
-        let mut stmt = conn.prepare(
-            "SELECT id, username, name, role FROM users WHERE deleted_at IS NULL ORDER BY id",
-        )?;
-        let out = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok::<_, rusqlite::Error>(out)
-    })();
 
-    let Ok(raw_users) = rows else {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "查询账号失败");
-    };
+    let res = state
+        .run_db(|conn| -> rusqlite::Result<Vec<Value>> {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, username, name, role FROM users WHERE deleted_at IS NULL ORDER BY id",
+            )?;
+            let raw_users = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<Result<Vec<(i64, String, String, String)>, _>>()?;
+            let mut all_roles = if raw_users.is_empty() {
+                std::collections::HashMap::new()
+            } else {
+                roles::roles_map(conn)?
+            };
+            let mut users = Vec::with_capacity(raw_users.len());
+            for (id, username, name, role) in raw_users {
+                let user_roles = all_roles.remove(&id).unwrap_or_default();
+                let menus = roles::menu_permissions(&user_roles);
+                users.push(json!({
+                    "id": id,
+                    "username": username,
+                    "name": name,
+                    "role": role,
+                    "roles": user_roles,
+                    "menus": menus,
+                }));
+            }
+            Ok(users)
+        })
+        .await;
 
-    let mut users = Vec::with_capacity(raw_users.len());
-    for (id, username, name, role) in raw_users {
-        let Ok(user_roles) = roles::roles(&conn, id) else {
-            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "查询角色失败");
-        };
-        let menus = roles::menu_permissions(&user_roles);
-        users.push(json!({
-            "id": id,
-            "username": username,
-            "name": name,
-            "role": role,
-            "roles": user_roles,
-            "menus": menus,
-        }));
+    match res {
+        Ok(Ok(users)) => json_ok(&json!({
+            "users": users,
+            "roles": roles::role_labels_json(),
+        })),
+        _ => json_error(StatusCode::INTERNAL_SERVER_ERROR, "查询账号失败"),
     }
-
-    json_ok(&json!({
-        "users": users,
-        "roles": roles::role_labels_json(),
-    }))
 }
 
 async fn manage_user(
     state: AppState,
     headers: HeaderMap,
+    extensions: Extensions,
     raw_body: Bytes,
     target_id_str: Option<String>,
     deleting: bool,
@@ -93,6 +97,7 @@ async fn manage_user(
     if !actor.has_role("admin") {
         return json_error(StatusCode::FORBIDDEN, "只有管理员可以管理账号");
     }
+    let ip = client_ip(&extensions);
 
     let mut body = parse_body_map(&raw_body);
     if is_truthy_plaintext_password(&body) {
@@ -101,11 +106,19 @@ async fn manage_user(
 
     let mut decrypted_password = String::new();
     if let Some(encrypted) = body.get("encrypted_password").cloned() {
-        let Ok(conn) = state.connect() else {
-            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "数据库连接失败");
+        let _permit = match state.security.crypto_semaphore.acquire().await {
+            Ok(p) => p,
+            Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "服务繁忙"),
         };
-        match crypto::decrypt_envelope(&conn, &state.login_key, &encrypted) {
-            Ok(creds) => {
+        let pool = Arc::clone(&state.pool);
+        let key = Arc::clone(&state.login_key);
+        let decrypt_res = tokio::task::spawn_blocking(move || {
+            let conn = pool.get().map_err(|_| "数据库连接失败".to_string())?;
+            crypto::decrypt_envelope(&conn, &key, &encrypted)
+        })
+        .await;
+        match decrypt_res {
+            Ok(Ok(creds)) => {
                 decrypted_password = creds
                     .get("password")
                     .and_then(Value::as_str)
@@ -116,7 +129,11 @@ async fn manage_user(
                     Value::String(decrypted_password.clone()),
                 );
             }
-            Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+            Ok(Err(msg)) if msg == "数据库连接失败" => {
+                return json_error(StatusCode::INTERNAL_SERVER_ERROR, msg);
+            }
+            Ok(Err(msg)) => return json_error(StatusCode::BAD_REQUEST, msg),
+            Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "解密失败"),
         }
     }
 
@@ -129,6 +146,25 @@ async fn manage_user(
         },
     };
 
+    // Pre-compute scrypt password hash off the async executor when creating or resetting password.
+    let precomputed_hash: Option<String> =
+        if !deleting && (creating || !decrypted_password.is_empty()) {
+            if let Err(msg) = password_policy::validate(&decrypted_password) {
+                return json_error(StatusCode::BAD_REQUEST, msg);
+            }
+            let _permit = match state.security.crypto_semaphore.acquire().await {
+                Ok(p) => p,
+                Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "服务繁忙"),
+            };
+            let pw_clone = decrypted_password.clone();
+            match tokio::task::spawn_blocking(move || auth::password_hash(&pw_clone)).await {
+                Ok(h) => Some(h),
+                Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "密码处理失败"),
+            }
+        } else {
+            None
+        };
+
     let Ok(conn) = state.connect() else {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, "数据库连接失败");
     };
@@ -136,7 +172,7 @@ async fn manage_user(
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, "事务开启失败");
     }
 
-    let tx_result: Result<i64, (StatusCode, String)> = (|| {
+    let tx_result: Result<(i64, String), (StatusCode, String)> = (|| {
         // Re-check actor still exists and holds admin role inside transaction.
         let current_exists: Option<i64> = conn
             .query_row(
@@ -179,7 +215,7 @@ async fn manage_user(
         };
 
         if deleting {
-            let (tid, _, _, t_roles) = target.expect("target checked above");
+            let (tid, uname, _, t_roles) = target.expect("target checked above");
             if tid == actor.id {
                 return Err((StatusCode::BAD_REQUEST, "不能删除当前登录账号".to_string()));
             }
@@ -223,7 +259,7 @@ async fn manage_user(
                         "删除缺陷分工失败".to_string(),
                     )
                 })?;
-            return Ok(tid);
+            return Ok((tid, uname));
         }
 
         let default_username = target.as_ref().map(|t| t.1.as_str()).unwrap_or("");
@@ -253,10 +289,6 @@ async fn manage_user(
                 "请填写姓名并选择有效角色".to_string(),
             ));
         }
-        if creating || !decrypted_password.is_empty() {
-            password_policy::validate(&decrypted_password)
-                .map_err(|msg| (StatusCode::BAD_REQUEST, msg.to_string()))?;
-        }
         if !creating && parsed_target_id == Some(actor.id) && !roles::has(&selected_roles, "admin")
         {
             return Err((
@@ -266,7 +298,9 @@ async fn manage_user(
         }
 
         let saved_id = if creating {
-            let pw_hash = auth::password_hash(&decrypted_password);
+            let pw_hash = precomputed_hash
+                .as_deref()
+                .ok_or_else(|| (StatusCode::BAD_REQUEST, "请填写有效密码".to_string()))?;
             conn.execute(
                 "INSERT INTO users(username,name,role,password_hash) VALUES(?1,?2,?3,?4)",
                 params![username, name, primary_role, pw_hash],
@@ -280,8 +314,7 @@ async fn manage_user(
                 params![username, name, primary_role, tid],
             )
             .map_err(map_user_sql_err)?;
-            if !decrypted_password.is_empty() {
-                let pw_hash = auth::password_hash(&decrypted_password);
+            if let Some(pw_hash) = precomputed_hash.as_deref() {
                 conn.execute(
                     "UPDATE users SET password_hash=?1 WHERE id=?2",
                     params![pw_hash, tid],
@@ -297,16 +330,16 @@ async fn manage_user(
                 "保存角色失败".to_string(),
             )
         })?;
-        Ok(saved_id)
+        Ok((saved_id, username))
     })();
 
-    let target_id = match tx_result {
-        Ok(id) => {
+    let (target_id, target_username) = match tx_result {
+        Ok(res) => {
             if conn.execute_batch("COMMIT").is_err() {
                 let _ = conn.execute_batch("ROLLBACK");
                 return json_error(StatusCode::INTERNAL_SERVER_ERROR, "提交失败");
             }
-            id
+            res
         }
         Err((status, msg)) => {
             let _ = conn.execute_batch("ROLLBACK");
@@ -321,7 +354,22 @@ async fn manage_user(
             None
         };
         let _ = auth::revoke_sessions(&conn, target_id, keep.as_deref());
+        state.security.clear_login_failures(&target_username);
     }
+
+    let event = if deleting {
+        "user_delete"
+    } else if creating {
+        "user_create"
+    } else {
+        "user_update"
+    };
+    let detail = if !creating && !deleting && !decrypted_password.is_empty() {
+        "password_reset"
+    } else {
+        "ok"
+    };
+    security::audit_log(event, &actor.username, &target_username, &ip, true, detail);
 
     json_ok(&json!({ "ok": true, "id": target_id }))
 }
@@ -341,26 +389,33 @@ fn map_user_sql_err(err: rusqlite::Error) -> (StatusCode, String) {
     )
 }
 
-async fn create_user(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    manage_user(state, headers, body, None, false).await
+async fn create_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    extensions: Extensions,
+    body: Bytes,
+) -> Response {
+    manage_user(state, headers, extensions, body, None, false).await
 }
 
 async fn update_user(
     State(state): State<AppState>,
     headers: HeaderMap,
+    extensions: Extensions,
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response {
-    manage_user(state, headers, body, Some(id), false).await
+    manage_user(state, headers, extensions, body, Some(id), false).await
 }
 
 async fn delete_user(
     State(state): State<AppState>,
     headers: HeaderMap,
+    extensions: Extensions,
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response {
-    manage_user(state, headers, body, Some(id), true).await
+    manage_user(state, headers, extensions, body, Some(id), true).await
 }
 
 pub fn router() -> Router<AppState> {

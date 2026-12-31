@@ -2,15 +2,15 @@
 
 use axum::body::Bytes;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{Extensions, HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::routing::post;
 use axum::Router;
 use rusqlite::{params, ErrorCode, OptionalExtension};
 use serde_json::{json, Value};
 
-use crate::http::{json_error, json_ok, parse_body_map, require_user};
-use crate::{db, AppState};
+use crate::http::{client_ip, json_error, json_ok, parse_body_map, require_user};
+use crate::{db, security, AppState};
 
 fn body_str(val: Option<&Value>) -> String {
     match val {
@@ -107,6 +107,7 @@ async fn update_project(
 async fn delete_project(
     State(state): State<AppState>,
     headers: HeaderMap,
+    extensions: Extensions,
     Path(id_str): Path<String>,
 ) -> Response {
     let user = match require_user(&state, &headers, false) {
@@ -119,6 +120,7 @@ async fn delete_project(
     let Ok(project_id) = id_str.parse::<i64>() else {
         return json_error(StatusCode::NOT_FOUND, "接口不存在");
     };
+    let ip = client_ip(&extensions);
     let Ok(conn) = state.connect() else {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, "数据库连接失败");
     };
@@ -185,6 +187,14 @@ async fn delete_project(
                 let _ = conn.execute_batch("ROLLBACK");
                 return json_error(StatusCode::CONFLICT, "项目删除失败，数据未更改");
             }
+            security::audit_log(
+                "project_delete",
+                &user.username,
+                &format!("project:{project_id}"),
+                &ip,
+                true,
+                &format!("tasks={deleted_tasks},bugs={deleted_bugs}"),
+            );
             json_ok(&json!({
                 "ok": true,
                 "id": project_id,

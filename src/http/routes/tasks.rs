@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{Extensions, HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::routing::{get, post};
 use axum::Router;
@@ -13,8 +13,10 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Map, Value};
 
 use crate::auth::unix_now;
-use crate::http::{json_error, json_ok, parse_body_map, require_user};
-use crate::{db, defects, reporting, roles, task_validation, weekly, work_items, AppState};
+use crate::http::{client_ip, json_error, json_ok, parse_body_map, require_user};
+use crate::{
+    db, defects, reporting, roles, security, task_validation, weekly, work_items, AppState,
+};
 
 #[derive(Debug, Clone)]
 struct TaskRow {
@@ -558,6 +560,7 @@ async fn update_task(
 async fn delete_task(
     State(state): State<AppState>,
     headers: HeaderMap,
+    extensions: Extensions,
     Path(id_str): Path<String>,
 ) -> Response {
     let user = match require_user(&state, &headers, false) {
@@ -567,6 +570,7 @@ async fn delete_task(
     let Ok(tid) = id_str.parse::<i64>() else {
         return json_error(StatusCode::BAD_REQUEST, "任务参数无效");
     };
+    let ip = client_ip(&extensions);
     let Ok(conn) = state.connect() else {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, "数据库连接失败");
     };
@@ -599,6 +603,14 @@ async fn delete_task(
                 let _ = conn.execute_batch("ROLLBACK");
                 return json_error(StatusCode::INTERNAL_SERVER_ERROR, "删除任务失败");
             }
+            security::audit_log(
+                "task_delete",
+                &user.username,
+                &format!("task:{tid}"),
+                &ip,
+                true,
+                "archived_and_deleted",
+            );
             json_ok(&json!({ "ok": true }))
         }
         Err((status, msg)) => {
@@ -942,302 +954,332 @@ async fn get_data(
         return json_error(StatusCode::FORBIDDEN, "当前角色只能查看自己的任务");
     }
 
-    let Ok(conn) = state.connect() else {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "数据库连接失败");
-    };
-
-    let payload: rusqlite::Result<Value> = (|| {
-        let raw_users: Vec<(i64, String, String, String)> = if admin {
-            let mut stmt = conn.prepare(
-                "SELECT id, username, name, role FROM users WHERE deleted_at IS NULL ORDER BY id",
-            )?;
-            let out = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-                .collect::<Result<Vec<_>, _>>()?;
-            out
-        } else {
-            let mut stmt = conn.prepare(
-                "SELECT id, username, name, role FROM users WHERE deleted_at IS NULL AND (id=?1 OR id IN (\
-                    SELECT a.user_id FROM assignments a JOIN assignments own ON own.task_id=a.task_id WHERE own.user_id=?2\
-                 )) ORDER BY id",
-            )?;
-            let out = stmt
-                .query_map(params![user.id, user.id], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            out
-        };
-
-        let mut users = Vec::with_capacity(raw_users.len());
-        for (id, username, name, role) in raw_users {
-            let user_roles = roles::roles(&conn, id)?;
-            let menus = roles::menu_permissions(&user_roles);
-            users.push(json!({
-                "id": id,
-                "username": username,
-                "name": name,
-                "role": role,
-                "roles": user_roles,
-                "menus": menus,
-            }));
-        }
-
-        let task_rows: Vec<TaskRow> = if task_scope == "mine" {
-            let mut stmt = conn.prepare(
-                "SELECT id, title, COALESCE(description, ''), status, start_date, end_date, progress, \
-                        created_at, project_id, module_id, accepted_at, accepted_by \
-                 FROM tasks WHERE EXISTS(SELECT 1 FROM assignments WHERE task_id=tasks.id AND user_id=?1) \
-                 ORDER BY id DESC",
-            )?;
-            let out = stmt
-                .query_map(params![user.id], |r| {
-                    Ok(TaskRow {
-                        id: r.get(0)?,
-                        title: r.get(1)?,
-                        description: r.get(2)?,
-                        status: r.get(3)?,
-                        start_date: r.get(4)?,
-                        end_date: r.get(5)?,
-                        progress: r.get(6)?,
-                        created_at: r.get(7)?,
-                        project_id: r.get(8)?,
-                        module_id: r.get(9)?,
-                        accepted_at: r.get(10)?,
-                        accepted_by: r.get(11)?,
-                    })
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            out
-        } else {
-            let mut stmt = conn.prepare(
-                "SELECT id, title, COALESCE(description, ''), status, start_date, end_date, progress, \
-                        created_at, project_id, module_id, accepted_at, accepted_by \
-                 FROM tasks ORDER BY id DESC",
-            )?;
-            let out = stmt
-                .query_map([], |r| {
-                    Ok(TaskRow {
-                        id: r.get(0)?,
-                        title: r.get(1)?,
-                        description: r.get(2)?,
-                        status: r.get(3)?,
-                        start_date: r.get(4)?,
-                        end_date: r.get(5)?,
-                        progress: r.get(6)?,
-                        created_at: r.get(7)?,
-                        project_id: r.get(8)?,
-                        module_id: r.get(9)?,
-                        accepted_at: r.get(10)?,
-                        accepted_by: r.get(11)?,
-                    })
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            out
-        };
-
-        let projects: Vec<Value> = if admin || task_scope == "all" {
-            let mut stmt = conn.prepare(
-                "SELECT id, name, description, created_at FROM projects ORDER BY id DESC",
-            )?;
-            let out = stmt
-                .query_map([], |r| {
-                    Ok(json!({
-                        "id": r.get::<_, i64>(0)?,
-                        "name": r.get::<_, String>(1)?,
-                        "description": r.get::<_, String>(2)?,
-                        "created_at": r.get::<_, String>(3)?,
-                    }))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            out
-        } else {
-            let mut stmt = conn.prepare(
-                "SELECT id, name, description, created_at FROM projects \
-                 WHERE EXISTS(SELECT 1 FROM tasks t JOIN assignments a ON a.task_id=t.id \
-                 WHERE t.project_id=projects.id AND a.user_id=?1) ORDER BY id DESC",
-            )?;
-            let out = stmt
-                .query_map(params![user.id], |r| {
-                    Ok(json!({
-                        "id": r.get::<_, i64>(0)?,
-                        "name": r.get::<_, String>(1)?,
-                        "description": r.get::<_, String>(2)?,
-                        "created_at": r.get::<_, String>(3)?,
-                    }))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            out
-        };
-
-        let project_ids: HashSet<i64> = projects
-            .iter()
-            .filter_map(|p| p.get("id").and_then(Value::as_i64))
-            .collect();
-
-        let modules: Vec<Value> = {
-            let mut stmt =
-                conn.prepare("SELECT id, project_id, name, description FROM modules ORDER BY id")?;
-            let out = stmt
-                .query_map([], |r| {
-                    let pid: i64 = r.get(1)?;
-                    Ok((
-                        pid,
-                        json!({
-                            "id": r.get::<_, i64>(0)?,
-                            "project_id": pid,
-                            "name": r.get::<_, String>(2)?,
-                            "description": r.get::<_, String>(3)?,
-                        }),
-                    ))
-                })?
-                .collect::<Result<Vec<_>, _>>()?
-                .into_iter()
-                .filter(|(pid, _)| project_ids.contains(pid))
-                .map(|(_, v)| v)
-                .collect();
-            out
-        };
-
-        let managed_projects: Vec<Value> = {
-            let mut stmt = conn.prepare(
-                "SELECT p.id, p.name, p.description, p.created_at, \
-                        (SELECT COUNT(*) FROM modules m WHERE m.project_id=p.id) AS module_count, \
-                        (SELECT COUNT(*) FROM tasks t WHERE t.project_id=p.id) AS task_count, \
-                        COALESCE((SELECT AVG(t.progress) FROM tasks t WHERE t.project_id=p.id), 0) AS average_progress \
-                 FROM projects p ORDER BY p.id DESC",
-            )?;
-            let out = stmt
-                .query_map([], |r| {
-                    Ok(json!({
-                        "id": r.get::<_, i64>(0)?,
-                        "name": r.get::<_, String>(1)?,
-                        "description": r.get::<_, String>(2)?,
-                        "created_at": r.get::<_, String>(3)?,
-                        "module_count": r.get::<_, i64>(4)?,
-                        "task_count": r.get::<_, i64>(5)?,
-                        "average_progress": r.get::<_, f64>(6)?,
-                    }))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            out
-        };
-
-        let mut tasks = Vec::with_capacity(task_rows.len());
-        for t in task_rows {
-            let assignees: Vec<Value> = {
-                let mut stmt = conn.prepare(
-                    "SELECT u.id, u.name, u.username, a.role \
-                     FROM assignments a JOIN users u ON u.id=a.user_id WHERE a.task_id=?1",
+    let payload = state
+        .run_db(move |conn| -> rusqlite::Result<Value> {
+            let raw_users: Vec<(i64, String, String, String)> = if admin {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT id, username, name, role FROM users WHERE deleted_at IS NULL ORDER BY id",
                 )?;
                 let out = stmt
-                    .query_map(params![t.id], |r| {
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                out
+            } else {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT id, username, name, role FROM users WHERE deleted_at IS NULL AND (id=?1 OR id IN (\
+                        SELECT a.user_id FROM assignments a JOIN assignments own ON own.task_id=a.task_id WHERE own.user_id=?2\
+                     )) ORDER BY id",
+                )?;
+                let out = stmt
+                    .query_map(params![user.id, user.id], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                out
+            };
+
+            let mut all_roles = if raw_users.is_empty() {
+                HashMap::new()
+            } else {
+                roles::roles_map(conn)?
+            };
+            let mut users = Vec::with_capacity(raw_users.len());
+            for (id, username, name, role) in raw_users {
+                let user_roles = all_roles.remove(&id).unwrap_or_default();
+                let menus = roles::menu_permissions(&user_roles);
+                users.push(json!({
+                    "id": id,
+                    "username": username,
+                    "name": name,
+                    "role": role,
+                    "roles": user_roles,
+                    "menus": menus,
+                }));
+            }
+
+            let task_rows: Vec<TaskRow> = if task_scope == "mine" {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT id, title, COALESCE(description, ''), status, start_date, end_date, progress, \
+                            created_at, project_id, module_id, accepted_at, accepted_by \
+                     FROM tasks WHERE EXISTS(SELECT 1 FROM assignments WHERE task_id=tasks.id AND user_id=?1) \
+                     ORDER BY id DESC",
+                )?;
+                let out = stmt
+                    .query_map(params![user.id], |r| {
+                        Ok(TaskRow {
+                            id: r.get(0)?,
+                            title: r.get(1)?,
+                            description: r.get(2)?,
+                            status: r.get(3)?,
+                            start_date: r.get(4)?,
+                            end_date: r.get(5)?,
+                            progress: r.get(6)?,
+                            created_at: r.get(7)?,
+                            project_id: r.get(8)?,
+                            module_id: r.get(9)?,
+                            accepted_at: r.get(10)?,
+                            accepted_by: r.get(11)?,
+                        })
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                out
+            } else {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT id, title, COALESCE(description, ''), status, start_date, end_date, progress, \
+                            created_at, project_id, module_id, accepted_at, accepted_by \
+                     FROM tasks ORDER BY id DESC",
+                )?;
+                let out = stmt
+                    .query_map([], |r| {
+                        Ok(TaskRow {
+                            id: r.get(0)?,
+                            title: r.get(1)?,
+                            description: r.get(2)?,
+                            status: r.get(3)?,
+                            start_date: r.get(4)?,
+                            end_date: r.get(5)?,
+                            progress: r.get(6)?,
+                            created_at: r.get(7)?,
+                            project_id: r.get(8)?,
+                            module_id: r.get(9)?,
+                            accepted_at: r.get(10)?,
+                            accepted_by: r.get(11)?,
+                        })
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                out
+            };
+
+            let projects: Vec<Value> = if admin || task_scope == "all" {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT id, name, description, created_at FROM projects ORDER BY id DESC",
+                )?;
+                let out = stmt
+                    .query_map([], |r| {
                         Ok(json!({
                             "id": r.get::<_, i64>(0)?,
                             "name": r.get::<_, String>(1)?,
-                            "username": r.get::<_, String>(2)?,
-                            "role": r.get::<_, String>(3)?,
+                            "description": r.get::<_, String>(2)?,
+                            "created_at": r.get::<_, String>(3)?,
                         }))
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
                 out
-            };
-
-            let accepted_by_name: Option<String> = match t.accepted_by {
-                Some(uid) => conn
-                    .query_row("SELECT name FROM users WHERE id=?1", params![uid], |r| {
-                        r.get(0)
-                    })
-                    .optional()?,
-                None => None,
-            };
-
-            let updates: Vec<Value> = {
-                let mut stmt = conn.prepare(
-                    "SELECT x.id, x.percent, x.note, x.update_date, x.created_at, u.name \
-                     FROM updates x JOIN users u ON u.id=x.user_id \
-                     WHERE x.task_id=?1 ORDER BY x.update_date DESC, x.id DESC",
+            } else {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT id, name, description, created_at FROM projects \
+                     WHERE EXISTS(SELECT 1 FROM tasks t JOIN assignments a ON a.task_id=t.id \
+                     WHERE t.project_id=projects.id AND a.user_id=?1) ORDER BY id DESC",
                 )?;
                 let out = stmt
-                    .query_map(params![t.id], |r| {
+                    .query_map(params![user.id], |r| {
                         Ok(json!({
                             "id": r.get::<_, i64>(0)?,
-                            "percent": r.get::<_, i64>(1)?,
-                            "note": r.get::<_, String>(2)?,
-                            "update_date": r.get::<_, String>(3)?,
-                            "created_at": r.get::<_, String>(4)?,
-                            "name": r.get::<_, String>(5)?,
+                            "name": r.get::<_, String>(1)?,
+                            "description": r.get::<_, String>(2)?,
+                            "created_at": r.get::<_, String>(3)?,
                         }))
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
                 out
             };
 
-            let latest: Option<(String, String)> = conn
-                .query_row(
-                    "SELECT created_at, note FROM updates WHERE task_id=?1 \
-                     ORDER BY created_at DESC, id DESC LIMIT 1",
-                    params![t.id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            let progress_updated_at = latest.as_ref().map(|(ts, _)| ts.clone());
-            let progress_note = latest.map(|(_, note)| note).unwrap_or_default();
-            let reminders =
-                reporting::task_reminders(&conn, t.id, &user, progress_updated_at.as_deref())?;
+            let project_ids: HashSet<i64> = projects
+                .iter()
+                .filter_map(|p| p.get("id").and_then(Value::as_i64))
+                .collect();
 
-            tasks.push(json!({
-                "id": t.id,
-                "title": t.title,
-                "description": t.description,
-                "status": t.status,
-                "start_date": t.start_date,
-                "end_date": t.end_date,
-                "progress": t.progress,
-                "created_at": t.created_at,
-                "project_id": t.project_id,
-                "module_id": t.module_id,
-                "accepted_at": t.accepted_at,
-                "accepted_by": t.accepted_by,
-                "assignees": assignees,
-                "accepted_by_name": accepted_by_name,
-                "updates": updates,
-                "progress_updated_at": progress_updated_at,
-                "progress_note": progress_note,
-                "report_reminders": reminders,
-            }));
-        }
+            let modules: Vec<Value> = {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT id, project_id, name, description FROM modules ORDER BY id",
+                )?;
+                let out = stmt
+                    .query_map([], |r| {
+                        let pid: i64 = r.get(1)?;
+                        Ok((
+                            pid,
+                            json!({
+                                "id": r.get::<_, i64>(0)?,
+                                "project_id": pid,
+                                "name": r.get::<_, String>(2)?,
+                                "description": r.get::<_, String>(3)?,
+                            }),
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?
+                    .into_iter()
+                    .filter(|(pid, _)| project_ids.contains(pid))
+                    .map(|(_, v)| v)
+                    .collect();
+                out
+            };
 
-        let (notifications, report_requests) = reporting::data(&conn, &user)?;
-        let (weekly_notifications, weekly_requests) = weekly::data(&conn, &user)?;
-        let todos = work_items::data(&conn, &user)?;
-        let bug_data = defects::data(&conn, &user)?;
+            let managed_projects: Vec<Value> = {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT p.id, p.name, p.description, p.created_at, \
+                            (SELECT COUNT(*) FROM modules m WHERE m.project_id=p.id) AS module_count, \
+                            (SELECT COUNT(*) FROM tasks t WHERE t.project_id=p.id) AS task_count, \
+                            COALESCE((SELECT AVG(t.progress) FROM tasks t WHERE t.project_id=p.id), 0) AS average_progress \
+                     FROM projects p ORDER BY p.id DESC",
+                )?;
+                let out = stmt
+                    .query_map([], |r| {
+                        Ok(json!({
+                            "id": r.get::<_, i64>(0)?,
+                            "name": r.get::<_, String>(1)?,
+                            "description": r.get::<_, String>(2)?,
+                            "created_at": r.get::<_, String>(3)?,
+                            "module_count": r.get::<_, i64>(4)?,
+                            "task_count": r.get::<_, i64>(5)?,
+                            "average_progress": r.get::<_, f64>(6)?,
+                        }))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                out
+            };
 
-        let mut map = Map::new();
-        map.insert("user".into(), json!(user));
-        map.insert("users".into(), Value::Array(users));
-        map.insert("tasks".into(), Value::Array(tasks));
-        map.insert("projects".into(), Value::Array(projects));
-        map.insert("modules".into(), Value::Array(modules));
-        map.insert("managed_projects".into(), Value::Array(managed_projects));
-        map.insert("task_scope".into(), json!(task_scope));
-        map.insert("todos".into(), Value::Array(todos));
-        map.insert("notifications".into(), Value::Array(notifications));
-        map.insert("report_requests".into(), Value::Array(report_requests));
-        map.insert(
-            "weekly_notifications".into(),
-            Value::Array(weekly_notifications),
-        );
-        map.insert("weekly_requests".into(), Value::Array(weekly_requests));
-        for (k, v) in bug_data {
-            map.insert(k, v);
-        }
-        Ok(Value::Object(map))
-    })();
+            let mut assignees_by_task: HashMap<i64, Vec<Value>> = HashMap::new();
+            let mut updates_by_task: HashMap<i64, Vec<Value>> = HashMap::new();
+            let mut latest_by_task: HashMap<i64, (String, i64, String)> = HashMap::new();
+            let mut user_names: HashMap<i64, String> = HashMap::new();
+            let mut reminders_by_task: HashMap<i64, Vec<Value>> = HashMap::new();
+
+            if !task_rows.is_empty() {
+                {
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT a.task_id, u.id, u.name, u.username, a.role \
+                         FROM assignments a JOIN users u ON u.id=a.user_id",
+                    )?;
+                    let mut rows = stmt.query([])?;
+                    while let Some(r) = rows.next()? {
+                        let tid: i64 = r.get(0)?;
+                        assignees_by_task.entry(tid).or_default().push(json!({
+                            "id": r.get::<_, i64>(1)?,
+                            "name": r.get::<_, String>(2)?,
+                            "username": r.get::<_, String>(3)?,
+                            "role": r.get::<_, String>(4)?,
+                        }));
+                    }
+                }
+
+                {
+                    let mut stmt = conn.prepare_cached("SELECT id, name FROM users")?;
+                    let mut rows = stmt.query([])?;
+                    while let Some(r) = rows.next()? {
+                        user_names.insert(r.get::<_, i64>(0)?, r.get::<_, String>(1)?);
+                    }
+                }
+
+                {
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT x.task_id, x.id, x.percent, x.note, x.update_date, x.created_at, u.name \
+                         FROM updates x JOIN users u ON u.id=x.user_id \
+                         ORDER BY x.task_id, x.update_date DESC, x.id DESC",
+                    )?;
+                    let mut rows = stmt.query([])?;
+                    while let Some(r) = rows.next()? {
+                        let tid: i64 = r.get(0)?;
+                        let uid_row: i64 = r.get(1)?;
+                        let percent: i64 = r.get(2)?;
+                        let note: String = r.get(3)?;
+                        let update_date: String = r.get(4)?;
+                        let created_at: String = r.get(5)?;
+                        let name: String = r.get(6)?;
+
+                        let is_newer = match latest_by_task.get(&tid) {
+                            None => true,
+                            Some((prev_ts, prev_id, _)) => {
+                                (created_at.as_str(), uid_row) > (prev_ts.as_str(), *prev_id)
+                            }
+                        };
+                        if is_newer {
+                            latest_by_task.insert(tid, (created_at.clone(), uid_row, note.clone()));
+                        }
+
+                        updates_by_task.entry(tid).or_default().push(json!({
+                            "id": uid_row,
+                            "percent": percent,
+                            "note": note,
+                            "update_date": update_date,
+                            "created_at": created_at,
+                            "name": name,
+                        }));
+                    }
+                }
+
+                let maintained_map: HashMap<i64, Option<String>> = task_rows
+                    .iter()
+                    .map(|t| {
+                        let ts = latest_by_task.get(&t.id).map(|(c, _, _)| c.clone());
+                        (t.id, ts)
+                    })
+                    .collect();
+                reminders_by_task = reporting::task_reminders_batch(conn, &user, &maintained_map)?;
+            }
+
+            let mut tasks = Vec::with_capacity(task_rows.len());
+            for t in task_rows {
+                let assignees = assignees_by_task.remove(&t.id).unwrap_or_default();
+                let accepted_by_name = t.accepted_by.and_then(|uid| user_names.get(&uid).cloned());
+                let updates = updates_by_task.remove(&t.id).unwrap_or_default();
+                let latest = latest_by_task.remove(&t.id);
+                let progress_updated_at = latest.as_ref().map(|(ts, _, _)| ts.clone());
+                let progress_note = latest.map(|(_, _, note)| note).unwrap_or_default();
+                let reminders = reminders_by_task.remove(&t.id).unwrap_or_default();
+
+                tasks.push(json!({
+                    "id": t.id,
+                    "title": t.title,
+                    "description": t.description,
+                    "status": t.status,
+                    "start_date": t.start_date,
+                    "end_date": t.end_date,
+                    "progress": t.progress,
+                    "created_at": t.created_at,
+                    "project_id": t.project_id,
+                    "module_id": t.module_id,
+                    "accepted_at": t.accepted_at,
+                    "accepted_by": t.accepted_by,
+                    "assignees": assignees,
+                    "accepted_by_name": accepted_by_name,
+                    "updates": updates,
+                    "progress_updated_at": progress_updated_at,
+                    "progress_note": progress_note,
+                    "report_reminders": reminders,
+                }));
+            }
+
+            let (notifications, report_requests) = reporting::data(conn, &user)?;
+            let (weekly_notifications, weekly_requests) = weekly::data(conn, &user)?;
+            let todos = work_items::data(conn, &user)?;
+            let bug_data = defects::data(conn, &user)?;
+
+            let mut map = Map::new();
+            map.insert("user".into(), json!(user));
+            map.insert("users".into(), Value::Array(users));
+            map.insert("tasks".into(), Value::Array(tasks));
+            map.insert("projects".into(), Value::Array(projects));
+            map.insert("modules".into(), Value::Array(modules));
+            map.insert("managed_projects".into(), Value::Array(managed_projects));
+            map.insert("task_scope".into(), json!(task_scope));
+            map.insert("todos".into(), Value::Array(todos));
+            map.insert("notifications".into(), Value::Array(notifications));
+            map.insert("report_requests".into(), Value::Array(report_requests));
+            map.insert(
+                "weekly_notifications".into(),
+                Value::Array(weekly_notifications),
+            );
+            map.insert("weekly_requests".into(), Value::Array(weekly_requests));
+            for (k, v) in bug_data {
+                map.insert(k, v);
+            }
+            Ok(Value::Object(map))
+        })
+        .await;
 
     match payload {
-        Ok(v) => json_ok(&v),
-        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "数据查询失败"),
+        Ok(Ok(v)) => json_ok(&v),
+        _ => json_error(StatusCode::INTERNAL_SERVER_ERROR, "数据查询失败"),
     }
 }
 

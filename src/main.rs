@@ -270,7 +270,7 @@ async fn main() {
     };
     if let Err(err) = https_server
         .handle(https_handle)
-        .serve(app.into_make_service())
+        .serve(app.into_make_service_with_connect_info::<SocketAddr>())
         .await
     {
         eprintln!("HTTPS server exited with error: {err}");

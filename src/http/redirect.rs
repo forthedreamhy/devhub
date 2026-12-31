@@ -1,7 +1,9 @@
 //! Plaintext HTTP redirect listener (`GET` -> 302 HTTPS, write methods -> 403 JSON).
 
 use axum::extract::State;
-use axum::http::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, LOCATION};
+use axum::http::header::{
+    CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, LOCATION, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+};
 use axum::http::{HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
@@ -16,9 +18,15 @@ pub struct RedirectState {
 }
 
 async fn handle_redirect(State(state): State<RedirectState>, method: Method, uri: Uri) -> Response {
-    if method == Method::GET {
+    if matches!(method, Method::GET | Method::HEAD) {
         let stripped = app_path(uri.path(), &state.base_path);
-        let suffix = if stripped == "/" { "/" } else { stripped };
+        // Collapse repeated leading slashes to prevent protocol-relative open redirect tricks.
+        let clean_tail = stripped.trim_start_matches('/');
+        let suffix = if clean_tail.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{clean_tail}")
+        };
         let query = uri
             .query()
             .filter(|q| !q.is_empty())
@@ -37,6 +45,8 @@ async fn handle_redirect(State(state): State<RedirectState>, method: Method, uri
         }
         headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
         headers.insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
+        headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+        headers.insert(X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
         return resp;
     }
 
@@ -49,10 +59,14 @@ async fn handle_redirect(State(state): State<RedirectState>, method: Method, uri
         }))
         .unwrap_or_default();
         let mut resp = (StatusCode::FORBIDDEN, body).into_response();
-        resp.headers_mut().insert(
+        let headers = resp.headers_mut();
+        headers.insert(
             CONTENT_TYPE,
             HeaderValue::from_static("application/json; charset=utf-8"),
         );
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+        headers.insert(X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
         return resp;
     }
 

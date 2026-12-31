@@ -17,12 +17,12 @@ async fn get_todos(State(state): State<AppState>, headers: HeaderMap) -> Respons
         Ok(u) => u,
         Err(resp) => return resp,
     };
-    let Ok(conn) = state.connect() else {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "数据库连接失败");
-    };
-    match work_items::data(&conn, &user) {
-        Ok(todos) => json_ok(&json!({ "todos": todos })),
-        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "查询待办失败"),
+    match state
+        .run_db(move |conn| work_items::data(conn, &user))
+        .await
+    {
+        Ok(Ok(todos)) => json_ok(&json!({ "todos": todos })),
+        _ => json_error(StatusCode::INTERNAL_SERVER_ERROR, "查询待办失败"),
     }
 }
 
@@ -38,20 +38,21 @@ async fn get_developer_availability(
     if !user.can_view("availability") {
         return json_error(StatusCode::FORBIDDEN, "无人员排期菜单权限");
     }
-    let start = query.get("start").map(String::as_str).unwrap_or("");
-    let end = query.get("end").map(String::as_str).unwrap_or("");
+    let start = query.get("start").cloned().unwrap_or_default();
+    let end = query.get("end").cloned().unwrap_or_default();
     let include_bugs = query.get("include_bugs").map(String::as_str).unwrap_or("1") == "1";
     let only_idle = query.get("only_idle").map(String::as_str).unwrap_or("1") == "1";
 
-    let Ok(conn) = state.connect() else {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "数据库连接失败");
-    };
-    match availability::data(&conn, start, end, include_bugs, only_idle) {
-        Ok(result) => json_ok(&result),
-        Err(_) => json_error(
+    match state
+        .run_db(move |conn| availability::data(conn, &start, &end, include_bugs, only_idle))
+        .await
+    {
+        Ok(Ok(result)) => json_ok(&result),
+        Ok(Err(_)) => json_error(
             StatusCode::BAD_REQUEST,
             "请填写有效的起止日期，结束日期不得早于开始日期",
         ),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "数据库连接失败"),
     }
 }
 

@@ -146,18 +146,13 @@ fn permissions(bug: &BugRow, people: &[MemberRow], user: &AuthUser) -> BugPermis
     }
 }
 
-fn serialize_bug(
-    conn: &Connection,
+fn serialize_bug_with(
     bug: &BugRow,
+    people: &[MemberRow],
+    image_count: i64,
     user: &AuthUser,
-) -> rusqlite::Result<Map<String, Value>> {
-    let people = members_typed(conn, bug.id)?;
-    let rights = permissions(bug, &people, user);
-    let image_count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM bug_images WHERE bug_id=?1",
-        params![bug.id],
-        |r| r.get(0),
-    )?;
+) -> Map<String, Value> {
+    let rights = permissions(bug, people, user);
 
     let assignees: Vec<Value> = people
         .iter()
@@ -192,7 +187,21 @@ fn serialize_bug(
     m.insert("can_develop".into(), json!(rights.can_develop));
     m.insert("can_delete".into(), json!(rights.can_delete));
     m.insert("image_count".into(), json!(image_count));
-    Ok(m)
+    m
+}
+
+fn serialize_bug(
+    conn: &Connection,
+    bug: &BugRow,
+    user: &AuthUser,
+) -> rusqlite::Result<Map<String, Value>> {
+    let people = members_typed(conn, bug.id)?;
+    let image_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM bug_images WHERE bug_id=?1",
+        params![bug.id],
+        |r| r.get(0),
+    )?;
+    Ok(serialize_bug_with(bug, &people, image_count, user))
 }
 
 fn fetch_bug_row(conn: &Connection, bug_id: i64) -> rusqlite::Result<Option<BugRow>> {
@@ -223,7 +232,7 @@ fn fetch_bug_row(conn: &Connection, bug_id: i64) -> rusqlite::Result<Option<BugR
 
 pub fn data(conn: &Connection, user: &AuthUser) -> rusqlite::Result<Map<String, Value>> {
     let bug_rows: Vec<BugRow> = {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, project_id, module_id, title, description, severity, status, resolution, \
                     due_date, created_by, created_at, updated_at \
              FROM bugs ORDER BY id DESC",
@@ -249,14 +258,58 @@ pub fn data(conn: &Connection, user: &AuthUser) -> rusqlite::Result<Map<String, 
         rows
     };
 
+    let mut members_by_bug: std::collections::HashMap<i64, Vec<MemberRow>> =
+        std::collections::HashMap::new();
+    let mut image_counts: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
+    if !bug_rows.is_empty() {
+        {
+            let mut stmt = conn.prepare_cached(
+                "SELECT a.bug_id, u.id, u.name, u.role AS account_role, \
+                        CASE WHEN a.role='developer' THEN '研发人员' ELSE '测试人员' END AS role, \
+                        a.role AS assignment_role \
+                 FROM bug_assignees a JOIN users u ON u.id=a.user_id \
+                 WHERE u.deleted_at IS NULL \
+                 AND (a.role='tester' OR EXISTS(SELECT 1 FROM user_roles r WHERE r.user_id=u.id AND r.role='dev')) \
+                 ORDER BY a.bug_id, u.id",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let bug_id: i64 = r.get(0)?;
+                members_by_bug.entry(bug_id).or_default().push(MemberRow {
+                    id: r.get(1)?,
+                    name: r.get(2)?,
+                    account_role: r.get(3)?,
+                    role: r.get(4)?,
+                    assignment_role: r.get(5)?,
+                });
+            }
+        }
+        {
+            let mut stmt =
+                conn.prepare_cached("SELECT bug_id, COUNT(*) FROM bug_images GROUP BY bug_id")?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                image_counts.insert(r.get::<_, i64>(0)?, r.get::<_, i64>(1)?);
+            }
+        }
+    }
+
     let mut bugs = Vec::with_capacity(bug_rows.len());
     for row in &bug_rows {
-        bugs.push(Value::Object(serialize_bug(conn, row, user)?));
+        let people = members_by_bug
+            .get(&row.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let img_cnt = image_counts.get(&row.id).copied().unwrap_or(0);
+        bugs.push(Value::Object(serialize_bug_with(
+            row, people, img_cnt, user,
+        )));
     }
 
     let bug_projects: Vec<Value> = {
-        let mut stmt = conn
-            .prepare("SELECT id, name, description, created_at FROM projects ORDER BY id DESC")?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, name, description, created_at FROM projects ORDER BY id DESC",
+        )?;
         let rows = stmt
             .query_map([], |r| {
                 Ok(json!({
@@ -271,8 +324,8 @@ pub fn data(conn: &Connection, user: &AuthUser) -> rusqlite::Result<Map<String, 
     };
 
     let bug_modules: Vec<Value> = {
-        let mut stmt =
-            conn.prepare("SELECT id, project_id, name, description FROM modules ORDER BY id")?;
+        let mut stmt = conn
+            .prepare_cached("SELECT id, project_id, name, description FROM modules ORDER BY id")?;
         let rows = stmt
             .query_map([], |r| {
                 Ok(json!({
@@ -287,7 +340,7 @@ pub fn data(conn: &Connection, user: &AuthUser) -> rusqlite::Result<Map<String, 
     };
 
     let raw_users: Vec<(i64, String, String)> = {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, name, role FROM users WHERE deleted_at IS NULL \
              AND EXISTS(SELECT 1 FROM user_roles r WHERE r.user_id=users.id AND r.role IN ('dev','test')) \
              ORDER BY id",
@@ -298,9 +351,14 @@ pub fn data(conn: &Connection, user: &AuthUser) -> rusqlite::Result<Map<String, 
         rows
     };
 
+    let mut all_roles = if raw_users.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        roles::roles_map(conn)?
+    };
     let mut bug_users = Vec::with_capacity(raw_users.len());
     for (id, name, role) in raw_users {
-        let user_roles = roles::roles(conn, id)?;
+        let user_roles = all_roles.remove(&id).unwrap_or_default();
         let menus = roles::menu_permissions(&user_roles);
         bug_users.push(json!({
             "id": id,

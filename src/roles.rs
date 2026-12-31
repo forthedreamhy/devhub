@@ -100,7 +100,7 @@ pub fn init_schema(db: &Connection) -> rusqlite::Result<()> {
 }
 
 pub fn roles(db: &Connection, uid: i64) -> rusqlite::Result<Vec<String>> {
-    let mut stmt = db.prepare("SELECT role FROM user_roles WHERE user_id=?1")?;
+    let mut stmt = db.prepare_cached("SELECT role FROM user_roles WHERE user_id=?1")?;
     let selected: HashSet<String> = stmt
         .query_map(params![uid], |row| row.get::<_, String>(0))?
         .collect::<Result<HashSet<_>, _>>()?;
@@ -108,6 +108,29 @@ pub fn roles(db: &Connection, uid: i64) -> rusqlite::Result<Vec<String>> {
         .iter()
         .filter(|r| selected.contains(**r))
         .map(|r| (*r).to_string())
+        .collect())
+}
+
+/// Batch-load roles for all users in a single SQL query to eliminate N+1 lookups.
+pub fn roles_map(db: &Connection) -> rusqlite::Result<std::collections::HashMap<i64, Vec<String>>> {
+    let mut stmt = db.prepare_cached("SELECT user_id, role FROM user_roles")?;
+    let mut raw: std::collections::HashMap<i64, HashSet<String>> = std::collections::HashMap::new();
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        let uid: i64 = r.get(0)?;
+        let role: String = r.get(1)?;
+        raw.entry(uid).or_default().insert(role);
+    }
+    Ok(raw
+        .into_iter()
+        .map(|(uid, selected)| {
+            let ordered = ORDER
+                .iter()
+                .filter(|r| selected.contains(**r))
+                .map(|r| (*r).to_string())
+                .collect();
+            (uid, ordered)
+        })
         .collect())
 }
 

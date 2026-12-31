@@ -294,7 +294,7 @@ pub fn data(db: &Connection, user: &AuthUser) -> rusqlite::Result<(Vec<Value>, V
     if user.can_view("weekly-management") {
         #[allow(clippy::type_complexity)]
         let req_rows: Vec<(i64, String, String, String, i64, String, i64, i64)> = {
-            let mut stmt = db.prepare(
+            let mut stmt = db.prepare_cached(
                 "SELECT id, title, week_start, week_end, due_at, note, created_by, created_at \
                  FROM weekly_requests ORDER BY id DESC",
             )?;
@@ -315,11 +315,30 @@ pub fn data(db: &Connection, user: &AuthUser) -> rusqlite::Result<(Vec<Value>, V
             rows
         };
 
+        let counts: std::collections::HashMap<i64, (usize, usize)> = if req_rows.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            let mut stmt = db.prepare_cached(
+                "SELECT e.request_id, COUNT(*), \
+                        SUM(CASE WHEN e.submitted_at IS NOT NULL THEN 1 ELSE 0 END) \
+                 FROM weekly_entries e JOIN users u ON u.id=e.user_id \
+                 WHERE u.deleted_at IS NULL GROUP BY e.request_id",
+            )?;
+            let mut map = std::collections::HashMap::new();
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let req_id: i64 = r.get(0)?;
+                let req_cnt: i64 = r.get(1)?;
+                let sub_cnt: i64 = r.get::<_, Option<i64>>(2)?.unwrap_or(0);
+                map.insert(req_id, (req_cnt as usize, sub_cnt as usize));
+            }
+            map
+        };
+
+        requests.reserve(req_rows.len());
         for (id, title, week_start, week_end, due_at, note, created_by, created_at) in req_rows {
-            let entries = items_typed(db, id)?;
-            let required_count = entries.len();
-            let submitted_count = entries.iter().filter(|e| e.submitted_at.is_some()).count();
-            let pending_count = required_count - submitted_count;
+            let (required_count, submitted_count) = counts.get(&id).copied().unwrap_or((0, 0));
+            let pending_count = required_count.saturating_sub(submitted_count);
             let overdue_count = if now > due_at { pending_count } else { 0 };
             requests.push(json!({
                 "id": id,

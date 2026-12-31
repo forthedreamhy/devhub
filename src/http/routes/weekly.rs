@@ -3,7 +3,7 @@
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::http::{Extensions, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
@@ -13,17 +13,17 @@ use rusqlite::params;
 use serde_json::json;
 
 use crate::auth::unix_now;
-use crate::http::{json_error, json_ok, parse_body_map, require_user};
+use crate::http::{
+    apply_security_headers, client_ip, json_error, json_ok, parse_body_map, require_user,
+};
 use crate::weekly_export::ExportError;
-use crate::{weekly, weekly_export, AppState};
+use crate::{security, weekly, weekly_export, AppState};
 
 const FILENAME_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'_')
     .remove(b'.')
     .remove(b'~');
-
-static X_CONTENT_TYPE_OPTIONS: HeaderName = HeaderName::from_static("x-content-type-options");
 
 async fn weekly_detail(
     State(state): State<AppState>,
@@ -40,13 +40,13 @@ async fn weekly_detail(
     let Ok(request_id) = id_str.parse::<i64>() else {
         return json_error(StatusCode::NOT_FOUND, "周报任务不存在");
     };
-    let Ok(conn) = state.connect() else {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "数据库连接失败");
-    };
-    match weekly::detail(&conn, request_id) {
-        Ok(Some(detail)) => json_ok(&detail),
-        Ok(None) => json_error(StatusCode::NOT_FOUND, "周报任务不存在"),
-        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "查询周报失败"),
+    match state
+        .run_db(move |conn| weekly::detail(conn, request_id))
+        .await
+    {
+        Ok(Ok(Some(detail))) => json_ok(&detail),
+        Ok(Ok(None)) => json_error(StatusCode::NOT_FOUND, "周报任务不存在"),
+        _ => json_error(StatusCode::INTERNAL_SERVER_ERROR, "查询周报失败"),
     }
 }
 
@@ -146,6 +146,7 @@ async fn mark_weekly_read(
 async fn export_weekly(
     State(state): State<AppState>,
     headers: HeaderMap,
+    extensions: Extensions,
     raw_body: Bytes,
 ) -> Response {
     let user = match require_user(&state, &headers, false) {
@@ -155,29 +156,45 @@ async fn export_weekly(
     if !user.has_role("admin") {
         return json_error(StatusCode::FORBIDDEN, "只有管理员可以导出周报");
     }
+    let ip = client_ip(&extensions);
     let body = parse_body_map(&raw_body);
-    let Ok(conn) = state.connect() else {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "数据库连接失败");
+    let request_ids = body.get("request_ids").cloned();
+
+    let build_res = state
+        .run_db(move |conn| -> Result<(Vec<u8>, usize), ExportError> {
+            if conn.execute_batch("BEGIN").is_err() {
+                return Err(ExportError::Internal("事务开启失败".to_string()));
+            }
+            let reports = match weekly_export::snapshot(conn, request_ids.as_ref()) {
+                Ok(r) => {
+                    let _ = conn.execute_batch("COMMIT");
+                    r
+                }
+                Err(err) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return Err(err);
+                }
+            };
+            let count = reports.len();
+            let bytes = weekly_export::build(&reports)?;
+            Ok((bytes, count))
+        })
+        .await;
+
+    let (bytes, count) = match build_res {
+        Ok(Ok(res)) => res,
+        Ok(Err(err)) => return map_export_err(err),
+        Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "数据库连接失败"),
     };
 
-    if conn.execute_batch("BEGIN").is_err() {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "事务开启失败");
-    }
-    let reports = match weekly_export::snapshot(&conn, body.get("request_ids")) {
-        Ok(r) => {
-            let _ = conn.execute_batch("COMMIT");
-            r
-        }
-        Err(err) => {
-            let _ = conn.execute_batch("ROLLBACK");
-            return map_export_err(err);
-        }
-    };
-
-    let bytes = match weekly_export::build(&reports) {
-        Ok(b) => b,
-        Err(err) => return map_export_err(err),
-    };
+    security::audit_log(
+        "weekly_export",
+        &user.username,
+        &format!("reports:{count}"),
+        &ip,
+        true,
+        "xlsx_exported",
+    );
 
     let filename = format!("DevHub-周报汇总-{}.xlsx", Local::now().format("%Y%m%d"));
     let encoded_name = utf8_percent_encode(&filename, FILENAME_ENCODE_SET).to_string();
@@ -196,10 +213,7 @@ async fn export_weekly(
         resp_headers.insert(CONTENT_DISPOSITION, val);
     }
     resp_headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    resp_headers.insert(
-        X_CONTENT_TYPE_OPTIONS.clone(),
-        HeaderValue::from_static("nosniff"),
-    );
+    apply_security_headers(resp_headers);
     resp
 }
 
