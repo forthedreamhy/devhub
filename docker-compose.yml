@@ -1,0 +1,18 @@
+services:
+  devhub:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: devhub:latest
+    container_name: devhub
+    restart: unless-stopped
+    ports:
+      - "8443:8443"
+      - "8000:8000"
+    environment:
+      TZ: Asia/Shanghai
+    volumes:
+      - devhub_data:/data
+
+volumes:
+  devhub_data:

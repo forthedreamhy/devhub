@@ -1,186 +1,437 @@
 # DevHub
 
-轻量级本地项目管理平台，使用 Python 标准库提供 HTTPS 服务，使用 SQLite 保存账号、任务、成员分工和进度记录。登录报文加密使用 `cryptography`，依赖记录在 `requirements.txt`。
+> 轻量级本地 / 内网项目管理平台（纯 Rust 单二进制服务 + 内置 SQLite + 纯 Rust TLS 1.2+）  
+> Lightweight local / intranet project management platform (pure-Rust single binary + bundled SQLite + TLS 1.2+)
 
-## 启动
+[中文文档](#中文文档) | [English Documentation](#english-documentation)
 
-安装 Python 3 后，在项目目录运行：
+---
 
-Windows 可直接双击 `start.bat`，启动器会查找可用的 Python 并自动打开浏览器。服务运行时请保留启动窗口。
+<a id="中文文档"></a>
+## 中文文档
 
-也可以在终端手动运行：
+### 1. 项目简介
 
-```powershell
-python server.py
+**DevHub** 是一款面向研发团队的轻量级本地/内网项目管理平台，采用纯 **Rust**（`axum` + `rustls` + 内置 `rusqlite`）构建，单二进制即可运行，无需安装外部数据库、Python 或系统 OpenSSL 动态库，静态前端页面直接复用，开箱即用。
+
+核心功能包括：
+
+- **六角色多选权限模型**：支持 `管理员`、`项目经理`、`研发经理`、`研发`、`需求`、`测试` 六种角色，单一账号可同时拥有多个角色，角色变更对已有登录会话即时生效。管理员拥有全部权限（含账号管理）；其余角色默认共享 10 项业务菜单查看权限并按服务端规则校验写入权限。
+- **项目管理与模块划分**：项目看板展示任务数量、完成情况与平均进度；支持项目与模块 CRUD、同项目模块名去重；删除模块保留任务并置空模块归属；删除项目在同一 SQLite 事务中原子备份任务并级联清理关联数据。
+- **研发任务、进度追踪与验收**：任务按“开发人 / 验收人”多选分组；任务名称与说明实施前后端一致的字符白名单与长度校验（50 / 500 字）；进度更新支持历史记录（说明最多 200 字）、100% 快捷完成、验收人专属验收及重新打开自动清除原验收状态；删除任务自动归档至“已删任务”。
+- **进度汇报通知**：支持按单项目或所有项目发布汇报任务，自动去重并保存发布时任务快照；支持站内未读数、待汇报标记、逾期补报与逾期统计。
+- **研发周报与纯 Rust `.xlsx` 导出**：自动下发给全部有效 `研发` 角色账号；管理员可多选（最多 100 份）已全部填写的周报合并导出 `.xlsx`。导出完全由纯 Rust 生成标准 OOXML，支持 `inlineStr` 防公式注入、`_xHHHH_` 转义、长文本按东亚宽度无损分块续行（行高 ≤ 409pt）、冻结首行首列、横向分页与重复表头打印。
+- **缺陷管理与图片附件**：支持严重 / 一般 / 轻微分级、创建人自动作为默认验证人、需求/测试/创建人验证待验证缺陷、完整流转事件日志；支持上传或粘贴最多 5 张图片（单张 ≤ 5MB，严格校验 PNG / JPEG / GIF / WebP 魔数）存入 SQLite。
+- **人员排期与统一“我的代办”**：按起止日期计算有效研发人员的未完成及逾期任务/缺陷占用情况；“我的代办”统一聚合研发任务、周报、进度汇报与缺陷事项。
+- **端到端安全机制**：
+  - 强制 **TLS 1.2+**；明文 HTTP 端口对 `GET` 返回 `302` 跳转 HTTPS，对写入方法返回 `403 JSON`。
+  - 密码采用独立随机盐 `scrypt` 哈希（`N=16384, r=8, p=5, dklen=64`），登录时自动将旧格式 `<salt>:<digest>` 升级为新格式。
+  - 登录、改密及管理员新建/重置密码均通过浏览器原生 Web Crypto API（`client_credentials.js`）使用 **RSA-OAEP-SHA256 + AES-256-GCM** 一次性加密信封传输，凭据消费即删，拒绝明文与重放。
+  - 随机 Bearer Token 仅在服务端保存 SHA-256 摘要，改密/重置/删号时自动撤销关联会话。
+
+---
+
+### 2. 单机部署与使用
+
+#### 环境要求
+
+- 从源码构建需安装 Rust stable 工具链（`rustc` / `cargo`）及 C 编译器（用于编译内置 SQLite）。
+- 编译完成后得到的 `devhub`（Windows 为 `devhub.exe`）为独立可执行文件，运行时无需外部依赖。
+
+#### 2.1 编译二进制
+
+```bash
+cargo build --release
 ```
 
-在新的 Python 环境运行前，先安装依赖：`python -m pip install -r requirements.txt`。
+生成的可执行文件位于 `target/release/devhub`（Windows 为 `target\release\devhub.exe`）。
 
-打开 <https://127.0.0.1:8443>。原来的 <http://127.0.0.1:8000> 会跳转到 HTTPS，明文 HTTP 接口拒绝接收登录和其他写入请求。首次启动会自动创建 `project.db`，仅初始化配置的管理员账号。
+#### 2.2 生成本地证书与登录加密私钥（首次部署）
 
-默认 HTTPS 端口为 8443，占用时会尝试 8444–8452；请使用启动窗口显示的地址。HTTP 跳转端口默认 8000，需保持可用。可通过 `python server.py --port 9443 --open-browser` 指定其他 HTTPS 端口。
+`certs/` 目录已在 `.gitignore` 中忽略，严禁将私钥或证书提交至代码仓库。首次启动前使用内置子命令一键生成（不会覆盖已有文件）：
 
-## 首次启动管理员
+```bash
+./target/release/devhub generate-cert --directory certs
+./target/release/devhub generate-login-key --output certs/login-private-key.pem
+```
 
-在 `config.json` 中配置首次创建的管理员：
+> 正式生产环境请将 `certs/localhost.pem`、`certs/localhost-key.pem` 替换为域名对应的受信任 CA 证书并在 `config.json` 中配置路径。
+
+#### 2.3 启动服务
+
+**Linux / macOS 一键启动**（若无可执行文件会自动编译，若缺少证书会自动生成）：
+
+```bash
+./start.sh
+```
+
+**Windows 一键启动**：双击 `start.bat` 或在 PowerShell 中运行：
+
+```powershell
+.\start.ps1
+```
+
+**手动指定参数启动**：
+
+```bash
+./target/release/devhub \
+  --config config.json \
+  --db project.db \
+  --static-root . \
+  --port 8443
+```
+
+支持的命令行参数与环境变量：
+
+| 参数 | 环境变量 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `--config` | `DEVHUB_CONFIG` | `config.json` | 配置文件路径；TLS 与登录私钥的相对路径相对该文件所在目录解析 |
+| `--port` | — | 读取 `config.json`（默认 `8443`） | 覆盖 HTTPS 端口；若端口被占用，自动顺延尝试最多 10 个连续端口 |
+| `--db` | `DEVHUB_DB_PATH` | 配置文件同目录 `project.db` | SQLite 数据库文件路径 |
+| `--static-root` | `DEVHUB_STATIC_ROOT` | 当前工作目录 | 前端静态文件（`index.html`、`client_credentials.js`、`favicon.*`）目录 |
+| `--open-browser` | — | `false` | 启动后自动在默认浏览器打开地址 |
+
+#### 2.4 从旧 Python 版无缝迁移
+
+Rust 版与原 Python 版共享 100% 兼容的 `project.db` 数据库结构和 `config.json` 配置格式：
+
+1. 停止旧 `server.py` 进程并备份原 `project.db`。
+2. 直接使用 Rust 版 `devhub` 指向原有 `config.json`、`certs/` 与 `project.db` 启动即可。
+3. 已有账号、密码哈希（含旧 scrypt 哈希）、任务、周报、缺陷和图片均无损保留，不会触发默认密码重置。
+
+#### 2.5 首次登录
+
+仅当数据库中尚无任何账号时，服务会自动创建 `config.json` 中 `bootstrap_admin` 指定的管理员账号（默认账号 `admin`，初始密码 `admin`）。首次登录必须先修改密码（8–64 位，不含空白字符，须同时包含字母、数字和特殊字符），修改完成后会撤销旧会话并要求使用新密码重新登录。
+
+---
+
+### 3. Docker 部署与使用
+
+仓库内置多阶段构建 `Dockerfile`、`docker-compose.yml`、默认容器配置 `docker/config.docker.json` 与自动初始化入口脚本 `docker/entrypoint.sh`：
+
+- 容器以非 root 用户（`devhub`, UID `10001`）运行。
+- 所有持久化数据集中保存在 `/data` 卷中：`/data/config.json`、`/data/project.db`、`/data/certs/`。
+- 首次启动时若 `/data` 中缺少配置文件或证书/私钥，入口脚本会自动生成；后续重启直接复用已有数据。
+
+#### 3.1 使用 Docker Compose 一键部署（推荐）
+
+```bash
+docker compose up -d --build
+```
+
+查看运行状态与日志：
+
+```bash
+docker compose ps
+docker compose logs -f devhub
+```
+
+访问地址：
+
+- HTTPS：`https://<服务器IP>:8443`
+- HTTP 自动跳转：`http://<服务器IP>:8000`（自动 `302` 跳转至 HTTPS）
+
+停止与更新：
+
+```bash
+docker compose down
+docker compose up -d --build
+```
+
+#### 3.2 使用 `docker build` / `docker run` 部署
+
+```bash
+# 构建镜像
+docker build -t devhub:latest .
+
+# 使用命名卷运行（数据持久化到 devhub_data）
+docker run -d \
+  --name devhub \
+  --restart unless-stopped \
+  -p 8443:8443 \
+  -p 8000:8000 \
+  -e TZ=Asia/Shanghai \
+  -v devhub_data:/data \
+  devhub:latest
+```
+
+若希望直接挂载宿主机目录（便于自定义 `config.json`、替换受信任 TLS 证书或导入已有 `project.db`）：
+
+```bash
+mkdir -p ./devhub-data/certs
+# 可选：放入已有 project.db、自定义 config.json 或受信任证书
+# 注意确保宿主机目录对容器 UID 10001 可读写
+sudo chown -R 10001:10001 ./devhub-data
+
+docker run -d \
+  --name devhub \
+  --restart unless-stopped \
+  -p 8443:8443 \
+  -p 8000:8000 \
+  -e TZ=Asia/Shanghai \
+  -v "$(pwd)/devhub-data:/data" \
+  devhub:latest
+```
+
+#### 3.3 反向代理子路径部署（Nginx / Caddy 等）
+
+在 `config.json` 中配置 `base_url`：
+
+- 完整公开地址：`"base_url": "https://example.com:9443/devhub"`
+- 或仅路径前缀：`"base_url": "/devhub"`
+
+服务同时支持代理原样转发 `/devhub/...` 以及代理先剥离 `/devhub` 再转发 `/` 两种模式；访问无尾斜杠 `/devhub` 时自动返回 `308` 跳转 `/devhub/`。
+
+---
+
+### 4. 配置文件说明（`config.json`）
 
 ```json
-"bootstrap_admin": {
-  "username": "admin",
-  "name": "管理员"
+{
+  "host": "127.0.0.1",
+  "port": 8443,
+  "base_url": "",
+  "http_redirect_port": 8000,
+  "bootstrap_admin": {
+    "username": "admin",
+    "name": "管理员"
+  },
+  "auth": {
+    "token_ttl_seconds": 7200
+  },
+  "tls": {
+    "certfile": "certs/localhost.pem",
+    "keyfile": "certs/localhost-key.pem"
+  },
+  "login_encryption": {
+    "private_key_file": "certs/login-private-key.pem",
+    "challenge_ttl_seconds": 120
+  }
 }
 ```
 
-`username` 为登录账号，支持3–40位英文字母、数字或下划线；`name` 为显示姓名。仅数据库中尚无任何账号时创建管理员，初始密码与账号完全相同（默认 `admin` / `admin`）。首次登录必须修改密码，修改前只能查询自身登录信息、修改密码或退出，业务接口全部拒绝访问；刷新页面仍须改密。
+| 字段 | 说明 |
+| :--- | :--- |
+| `host` | 监听地址（单机默认 `127.0.0.1`，容器或局域网共享设为 `0.0.0.0`） |
+| `port` | HTTPS 监听端口（1–65535，默认 `8443`） |
+| `base_url` | 反向代理完整 URL 或路径前缀（如 `"/devhub"`），留空表示根路径部署 |
+| `http_redirect_port` | 明文 HTTP 跳转端口（默认 `8000`），设为 `null` 可关闭跳转监听 |
+| `bootstrap_admin` | 仅空库首次启动时创建的管理员账号（`username` 3–40 位字母/数字/下划线，`name` 1–50 字） |
+| `auth.token_ttl_seconds` | Bearer Token 有效期（秒，默认 `7200`） |
+| `tls.certfile` / `tls.keyfile` | HTTPS PEM 证书与私钥路径（相对 `config.json` 所在目录解析） |
+| `login_encryption.private_key_file` | RSA ≥ 2048 位 PKCS#8 PEM 登录解密私钥路径（与 TLS 私钥独立存放） |
+| `login_encryption.challenge_ttl_seconds` | 一次性加密凭据有效期（1–600 秒，默认 `120`） |
 
-新密码遵循现有长度和复杂度规则，不能与初始密码相同。修改后清除强制改密状态并撤销该账号的所有 Token，需要用新密码重新登录。账号密码及改密报文继续加密传输，数据库只保存密码哈希。
+---
 
-已有数据库升级时保留全部账号及密码，不触发默认密码重置；修改初始化配置不会重命名已有管理员或重置其密码。旧版本创建的演示数据会保留，新安装不再自动添加演示成员和任务。
+### 5. 开发与校验命令
 
-管理员可以创建/编辑任务、设置计划日期、分配多位成员与角色、调整任务进度。任务状态分为待开始、进行中、已完成，新建任务默认为待开始。成员可以查看本人参与的任务，并在任务计划周期内提交日期和说明；提交记录保存在 SQLite 中。任务完成后，分配给该任务的验收人员可在任务表的“是否验收”列点击“验收”；任务重新打开时会清除原验收状态。
+```bash
+# Rust 格式化、静态检查与全量集成测试（含 Node WebCrypto 互通与 Python 旧库兼容性测试）
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
 
-研发任务标题旁支持“我的任务 / 所有任务”切换。研发角色默认查看自己的任务，可切换为只读查看全部任务；管理员默认查看全部任务，也可切换为自己的任务。研发人员仍只能维护自己参与的任务，接口会拒绝修改他人的任务。需求、测试角色继续仅查看参与的任务。
+# 构建发布版单二进制
+cargo build --release
 
-## 角色与账号
-
-系统提供六种账号角色：管理员、项目经理、研发经理、研发、需求、测试。账号支持同时选择多个角色，列表展示全部角色，并可按任一角色筛选。
-
-管理员拥有全部菜单权限（含账号管理）。其余角色均可访问：我的代办、项目总览、项目看板、研发任务、缺陷管理、进度记录、通知中心、项目管理、人员排期、周报管理。页面及查询接口按此清单开放；项目、任务、周报等增删改操作与导出的原有权限规则继续生效，账号管理仅管理员可用。同时勾选其他角色时叠加其已有权限，例如“项目经理 + 研发”可使用研发角色的功能，“研发 + 测试”可参与对应的研发和测试分工。拥有研发角色的账号会收到研发周报任务，每人只下发一次；管理员角色的保护规则继续生效。角色调整对现有登录会话即时生效。
-
-- 管理员：可管理所有项目和任务，拥有单独的“账号管理”菜单，可新建、修改、删除人员账号、指定角色和设置密码。
-- 研发：默认查看自己参与的任务，可切换为只读查看所有任务；仅能维护自己参与的任务。需求、测试仅查看参与的任务。权限均在服务端校验。
-
-账号角色与任务分工分别设置：任务只分“开发人”和“验收人”，两组都使用支持姓名搜索的下拉多选框，收起时显示已选人员，同一人可以同时属于两组；至少需要选择一名参与人员。原有前端、后端、研发等分工归入开发人，原测试分工归入验收人。删除账号会立即禁止登录、移除任务分工，保留已提交的历史进度；已删除账号的登录名保留占用。不能删除当前登录账号或取消自己的管理员角色。重设其他人员密码后，其原有登录会失效。
-
-## 项目与进度
-
-“项目看板”显示每个项目的任务、各任务进度、完成数量及平均任务进度。管理员可新建、编辑项目；“研发任务”支持按项目和状态筛选，并可修改任务所属项目。
-
-管理员拥有单独的“项目管理”页面，支持搜索、新建、编辑、删除项目，并可通过“管理模块”为每个项目设置多个模块。模块支持新建、编辑、删除；同一个项目中的模块名称不能重复，不同项目可使用同名模块。
-
-新建任务必须手动选择实际项目和模块，不提供“默认项目”和“未分配模块”选项；如没有实际项目，请先新建项目或修改默认项目名称，并设置模块。切换项目时会重新选择模块；任务列表支持按模块筛选。删除模块会保留任务，并将任务归入“未分配模块”。原有任务升级后默认为未分配模块。
-
-删除项目之前会显示受影响的模块、任务及进度记录数量。确认后，项目及其全部模块、任务、成员分工和进度记录在同一事务中删除；任一步失败均回滚。此操作仅管理员可用，删除后无法撤销。
-
-任务列表显示最近一次进度维护的实际时间和说明，长说明显示省略号，鼠标悬停或键盘聚焦可查看全文。管理员直接调整任务进度也会生成历史记录。
-
-管理员可以删除任务，确认后会将任务原字段、删除人和删除时间写入备份表，再删除原任务及其成员分工、进度记录。管理员可在“已删任务”菜单查看备份详情；删除整个项目时，其中的任务也会备份。已有数据升级后保留，原有任务自动归入“默认项目”，可按实际需要调整。
-
-## 进度汇报通知
-
-管理员在“项目管理”中可点击“发布进度汇报”，选择一个项目或所有项目，设置汇报开始、截止时间和要求。也可以直接使用项目行内的“发布汇报”。
-
-- 单项目发布：通知发布时参与该项目任务的成员。所有项目发布：通知所有有效账号，没有任务的账号会显示本轮无需汇报。
-- 每个成员对自己参与的每项任务分别汇报；同一人兼任开发人和验收人时，一个任务只需提交一次。通知与任务名单按发布时保存，不自动增加后来新建的任务。
-- 通知保存在 SQLite；在线页面每 30 秒检查一次，离线成员登录后仍可看到。侧边栏显示未读数，页面顶部显示待汇报任务数。
-- 在“通知中心”点击“去汇报”，或在自己的任务中正常更新进度，都会完成该任务当前已开始的待汇报通知；进展说明必填。一次提交可完成同一任务重叠的多个已开始汇报通知。
-- 发布后，维护时间为空或早于发布时间的任务会显示待汇报标记；一人提交后，其他成员仍保留各自的待汇报提醒。任务列表可筛选“待汇报”。
-- 尚未开始时不能提交本轮汇报。截止后仍可补报并记录为逾期；管理员可以查看每人的提交时间、进度和说明，以及未读、未报和逾期情况。管理员为任务整体调整进度不会代替其他成员完成个人汇报。
-- 汇报通知可要求已超过原任务计划周期的任务更新当前进度。删除任务或移除成员分工后，相应待办不再计入应汇报数量；删除项目后保留通知历史，项目范围不会变成全站范围。
-
-通知目前为站内通知，需要成员打开平台查看。
-
-## 研发任务文本校验
-
-新建和编辑研发任务时，名称必填且不超过50个字符，只允许中文、英文字母、数字、`-`和`_`。任务说明可留空，不超过500个字符，只允许中文、英文字母、数字及 `-_.,@*+#&，。、\/[]【】`。两项均不允许空格、换行或其他字符。字段旁的问号图标通过鼠标悬停、键盘聚焦或手机点击显示填写规则，输入框底部只显示校验错误。页面与接口同时校验，失败时不保存任何字段；已有记录不会被自动修改。
-
-任务列表中的名称和说明超长时显示省略号，可通过鼠标悬停或键盘聚焦查看全文，手机端支持点击查看。
-
-## 周报与统一待办
-
-管理员在“周报管理”创建填写任务，设置周报周期、截止时间和要求，下发给发布时所有有效的“研发”角色账号。系统自动生成每人的站内通知和待办。
-
-研发人员在“我的代办”或“通知中心”使用一个“周报内容”输入框填写周报，内容必填，提交后仍可编辑；截止后允许补交并保留首次提交时间。管理员可在周报管理查看已填、未填、逾期人数，点击“查看填写情况”会进入独立详情页。详情页按人员列出状态、周报内容和提交时间，可按填写状态或关键词筛选；长内容显示省略号，悬停或手机点击可查看全文。管理员不能代替其他账号提交周报。
-
-“我的代办”统一列出研发任务、周报任务、进度汇报任务和缺陷处理事项，支持按类型、完成状态、逾期状态和关键词筛选。管理员可按人员筛选所有有效账号的事项；其他角色只能读取自己的待办。普通研发任务以任务完成状态判断完成，周报和进度汇报分别按个人提交情况判断完成。
-
-左侧菜单顶部在网站图标和收缩按钮之间显示网站名称 DevHub。左侧菜单支持收起和展开，收起时只显示 SVG 图标，悬停可查看菜单名称；显示偏好保存在当前浏览器，下次打开会保留。小屏幕首次打开默认收起。
-
-编辑弹窗手动关闭仅使用右上角 ×，点击遮罩和按 Esc 不会关闭；人员下拉框可用 Esc 收起，输入搜索词时回车不会误提交任务。
-
-手机端菜单展开时覆盖页面，点击遮罩或菜单项即可收起。任务及其他表格以带字段标签的卡片显示；筛选项、按钮可换行，输入框和弹窗适配窄屏与触控。登录页使用单色 DevHub 线条字标。
-
-## 修改密码
-
-点击菜单底部的头像，选择“修改密码”，填写当前密码、新密码和确认密码。新密码需为8–64位、不含空白字符，并包含字母、数字和特殊字符。前端和后端均校验，新密码不能与当前密码相同；管理员新建账号或重置密码也遵循同一规则。旧账号原密码仍可登录。
-
-密码字段使用加密报文提交。修改成功后该账号的全部 Token 会被撤销，弹出“密码已修改”提示，确认后进入登录页，需使用新密码登录。
-
-## 缺陷管理
-
-缺陷按项目管理，可选项目下模块，标题最多50字、说明最多300字，程度分为严重、一般、轻微。至少指定一名研发人员，新建人自动成为默认验证人，无需选择测试人员。支持上传或在说明框粘贴图片，最多5张，单张不超过5MB，支持PNG、JPEG、GIF、WebP；图片随缺陷保存在SQLite中，可预览、放大或移除。
-
-所有已登录成员可登记、查看缺陷。管理员和新建人可编辑缺陷信息；指定研发人员可更新处理状态及修复说明。研发提交“待验证”后，任何需求或测试角色账号以及新建人均可验收、关闭或驳回，无需预先分配。修复和验证说明最多300字，删除仅管理员可执行。处理记录保留操作人、状态变化、说明和时间。旧“阻塞”程度自动归入“严重”。
-
-相关人员的缺陷处理事项进入“我的代办”；研发提交待验证后，该研发人员的当前处理事项完成，测试验证通过后缺陷关闭。删除模块会保留缺陷并清空模块归属；删除项目会连带删除该项目缺陷、人员分工和处理记录。
-
-## 周报 Excel 导出
-
-管理员在“周报管理”勾选一个或多个已全部填写完成的周报任务，点击“导出 Excel”，下载合并的 `.xlsx`。未全部填写的任务不能勾选，导出接口会再次校验完成情况与管理员权限。单次最多选择 100 个任务。
-
-工作表按周报周期升序排列，第一列仅显示日期范围，人员作为后续列。同名人员通过账号区分，不同周报的人员合并为统一列，未下发该任务的人员标明“未下发”。内容保留换行，长文本自动分成续行以避免 Excel 行高限制导致截断，续行的第一列仍只显示日期范围。导出包含冻结表头及日期列、深绿表头、浅色隔行背景、横向打印与重复表头。导出使用 Python 标准库，不增加运行依赖，不修改数据库。
-
-## 人员排期
-
-所有角色可查看的“人员排期”可选择起止日期，默认筛选没有工作任务的研发人员，也可取消“仅看无工作任务”查看全部研发人员及工作数量。
-
-统计按未完成研发任务的预计周期与目标日期范围是否重叠计算，起止边界包含当天；任务中仅担任验收人的分工不计入研发排期。已完成任务不占用排期，尚未完成的逾期任务仍视为占用。周报、进度汇报等日常填写事项不计入研发排期。
-
-可选择计入待处理、处理中的缺陷；未排期或尚未完成的逾期缺陷会继续视为占用并标明。已提交测试验证、已关闭或驳回的缺陷不占用研发排期。仅统计有效的研发角色账号，可按姓名、账号筛选，并查看每人的任务与缺陷明细。
-
-“我的代办”位于菜单第一项，默认仅显示当前账号的事项，角标也仅统计自己的未完成事项。管理员可以显式切换所有人员或指定人员进行查看，其他人员的任务不会默认混入个人列表。
-
-页面正文、表格、菜单、按钮和弹窗字号已整体放大；手机端表格以卡片展示，筛选栏与操作按钮支持换行。
-
-## 登录安全与配置
-
-启动时读取 `config.json`，可通过 `python server.py --config 其他配置.json` 指定配置文件。反向代理部署可在 `base_url` 配置公开访问地址，例如 `https://192.168.1.20:9443/devhub`；应用会将网页、静态资源和 API 挂载在 `/devhub` 下。也可只配置路径前缀 `"/devhub"`，此时服务启动地址会按本机 HTTPS 地址拼接。代理可以把 `/devhub/` 原样转发，也可以先剥掉 `/devhub` 再转发。留空表示根路径部署。
-
-- `auth.token_ttl_seconds`：Token 有效期，单位秒，默认 7200（2 小时）。修改后重启服务，对新签发的 Token 生效。
-- `tls.certfile`：HTTPS 证书文件路径。
-- `tls.keyfile`：HTTPS 私钥文件路径。私钥只留在服务端，不会返回给浏览器；证书及私钥目录已加入 Git 忽略规则。
-- `login_encryption.private_key_file`：登录报文解密私钥路径，与 HTTPS 私钥分别存放，启动时读取。
-- `login_encryption.challenge_ttl_seconds`：登录报文一次性凭据有效期，默认 120 秒，与 Token 有效期分别配置。
-- `host`、`port`：服务监听地址和 HTTPS 端口。
-- `base_url`：反向代理对外发布的完整 URL 或路径前缀，支持 `https://主机:端口/devhub` 或 `"/devhub"`；默认空字符串表示根路径。
-- `http_redirect_port`：旧 HTTP 地址的跳转端口，设为 `null` 可关闭跳转服务。
-
-账号、密码和 Token 通过 TLS 1.2 或以上版本加密传输。SQLite 中密码使用独立随机盐的 scrypt 哈希保存，参数 N=16384、r=8、p=5；旧哈希会在成功登录时自动升级，原密码继续可用。登录名仍用于查询和去重。
-
-登录账号密码还在浏览器中使用 Web Crypto API 生成的 AES-256-GCM 临时密钥加密，临时密钥由服务端 RSA 公钥以 OAEP-SHA256 加密封装。登录 POST 只含 `challenge_id`、`encrypted_key`、`iv`、`ciphertext`，接口拒绝明文 `username/password`。一次性凭据在首次使用后失效，密文篡改或重放会被拒绝；账号管理中新增和重置密码也使用同样的加密报文。
-
-这层报文加密保留 HTTPS 作为公钥分发和 Token 传输的安全基础。浏览器开发者工具显示的是浏览器内部的业务内容，HTTPS 本身不会隐藏其中的原始字段；增加报文加密后，请求体不再包含原始账号密码。使用新版页面时请刷新，旧版明文客户端会收到 400。
-
-本机已生成 `certs/login-private-key.pem`。新部署时可用 `python -c "from credential_crypto import generate_key; generate_key('certs/login-private-key.pem')"` 生成独立私钥；命令不会覆盖已有文件。不要把私钥放进前端文件或代码仓库。
-
-登录成功返回随机 Bearer Token，后续接口通过 `Authorization: Bearer <token>` 验证身份。Token 不包含账号或密码，服务端仅保存其 SHA-256 摘要、所属账号和绝对过期时间，支持注销、删除账号及重设密码后的撤销；权限每次按账号当前角色校验。使用随机 Token，无需额外配置签名密钥。浏览器仅在当前标签页的 `sessionStorage` 保存 Token，不保存账号密码。
-
-Token 过期时会弹出“登录已过期”提示，点击“重新登录”后进入登录页。服务端返回 401 也会触发此提示。错误账号密码仍在登录表单中显示错误。
-
-本机已生成自签名证书，未修改系统或浏览器的信任设置。浏览器首次访问可能提示证书未受信任；正式部署时应在配置中替换为域名对应的受信任证书。重新生成本机证书可运行 `python generate_dev_cert.py`（仅生成步骤需要 `cryptography`，不会覆盖已有证书）。证书路径相对配置文件所在目录解析。
-
-参考：[OWASP 密码存储建议](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html)、[OWASP 会话管理](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html)、[Bearer Token 标准 RFC 6750](https://www.rfc-editor.org/rfc/rfc6750)。
-
-报文加密使用浏览器原生 [Web Crypto API](https://developer.mozilla.org/en-US/docs/Web/API/SubtleCrypto/encrypt) 与服务端 [cryptography RSA-OAEP](https://cryptography.io/en/stable/hazmat/primitives/asymmetric/rsa/)，未自行实现加密算法。
-
-## 检查
-
-后端测试使用独立的临时 SQLite 数据库，不修改工作区的 `project.db`：
-
-```powershell
-python -m unittest -v test_server
-python -m unittest -v test_reporting
-python -m unittest -v test_weekly
-python -m unittest -v test_credentials
-python -m unittest -v test_defects
-python -m unittest -v test_weekly_export
-python -m unittest -v test_task_validation
-python -m unittest -v test_bootstrap
-python -m unittest -v test_account_roles
-python -m unittest -v test_menu_access
+# 前端页面逻辑测试
 node test_frontend.cjs
 ```
 
-测试的演示账号和任务仅写入临时数据库。Token 已持久化到 SQLite，测试中的 HTTPS 证书验证使用独立的临时证书，不改动系统信任设置。
+---
 
-更新任务进度时，可点击百分比旁的“已完成”按钮将进度填为100%；仍需点击提交进度或提交汇报后保存。每次提交进度都会写入历史记录，任务列表可查看每次更新的时间、人员、进度和说明；进度说明最多200字。各类列表支持分页，带筛选条件的列表可一键重置筛选。长文本最多展示两行，悬停或聚焦可查看完整内容；分页固定在列表底部，数据区独立滚动，页面整体不滚动。项目总览中的动态也按两行省略并支持分页查看。
+<a id="english-documentation"></a>
+## English Documentation
+
+### 1. Overview
+
+**DevHub** is a lightweight, self-hosted local/intranet project management platform rewritten in pure **Rust** (`axum` + `rustls` + bundled `rusqlite`). It compiles into a single standalone binary with zero external database, Python, or system OpenSSL runtime dependencies, while preserving 100% database, API, protocol, and static UI compatibility with the original Python version.
+
+Key features:
+
+- **Multi-Role Access Control (6 Roles)**: Supports `admin`, `project_manager`, `dev_manager`, `dev`, `product`, and `test`. Accounts can hold multiple roles simultaneously, and role updates take effect immediately on active sessions. Administrators have full access (including Account Management); all other roles share read access to 10 operational menus with server-side write enforcement.
+- **Projects & Modules**: Kanban board with completion counts and average progress; full project and module CRUD with per-project unique module names; module deletion preserves tasks (clearing `module_id`); project deletion atomically archives all tasks and cascades related records in a single SQLite transaction.
+- **Development Tasks, Progress & Acceptance**: Assign multiple developers and reviewers per task; shared client/server allow-list validation for task titles (≤ 50 chars) and descriptions (≤ 500 chars); progress update history (notes ≤ 200 chars), 100% completion shortcut, reviewer-only acceptance, and automatic archival to Deleted Tasks.
+- **Progress Report Notifications**: Publish single-project or organization-wide progress reporting rounds with deduplicated snapshots, in-app unread badges, stale-maintenance reminders, and overdue tracking.
+- **Weekly Reports & Pure-Rust `.xlsx` Export**: Automatically dispatched to all active `dev` accounts. Admins can export up to 100 completed weekly reports into a merged `.xlsx` workbook generated purely in Rust—using `inlineStr` (preventing Excel formula injection), `_xHHHH_` escaping, lossless East-Asian-width line chunking (row height ≤ 409pt), frozen header/date panes, and landscape print layout.
+- **Defect Tracking with Image Attachments**: Severity levels (`严重` / `一般` / `轻微`), creator-as-default-verifier workflow, verification by any `product`/`test` role or creator, full event history, and up to 5 embedded images (≤ 5 MiB each) stored in SQLite with strict PNG / JPEG / GIF / WebP magic-byte verification.
+- **Developer Availability & Unified "My To-dos"**: Date-range overlap calculation across active/overdue tasks and optional open defects; unified to-do view across tasks, weekly reports, progress reports, and defects.
+- **Defense-in-Depth Security**:
+  - Enforced **TLS 1.2+**; plaintext HTTP port responds with `302` redirect to HTTPS for `GET` and `403 JSON` for write methods.
+  - Salted `scrypt` password hashing (`N=16384, r=8, p=5, dklen=64`) with automatic login-time upgrade from legacy `<salt>:<digest>` (`p=1`) hashes.
+  - Browser Web Crypto API (`client_credentials.js`) hybrid credential envelopes using **RSA-OAEP-SHA256 + AES-256-GCM** with one-use challenges consumed atomically inside `BEGIN IMMEDIATE` transactions; plaintext credential payloads and replays are rejected.
+  - Random Bearer tokens stored only as SHA-256 hex digests, revoked upon logout, password change/reset, or account deletion.
+
+---
+
+### 2. Standalone Deployment & Usage
+
+#### Prerequisites
+
+- To build from source: Rust stable toolchain (`rustc` / `cargo`) and a C compiler (for bundled SQLite).
+- The resulting `devhub` / `devhub.exe` binary runs standalone with no external runtime dependencies.
+
+#### 2.1 Build Release Binary
+
+```bash
+cargo build --release
+```
+
+The binary is output to `target/release/devhub` (Windows: `target\release\devhub.exe`).
+
+#### 2.2 Generate Local TLS Certificate & Login Encryption Key (First Run)
+
+The `certs/` directory is gitignored—never commit private keys or certificates. Generate local development credentials using the built-in CLI subcommands (existing files are never overwritten):
+
+```bash
+./target/release/devhub generate-cert --directory certs
+./target/release/devhub generate-login-key --output certs/login-private-key.pem
+```
+
+> For production, replace `certs/localhost.pem` and `certs/localhost-key.pem` with a CA-signed certificate matching your domain and update `config.json`.
+
+#### 2.3 Run Standalone
+
+**Linux / macOS quick start** (auto-builds if missing and auto-generates missing certs/keys):
+
+```bash
+./start.sh
+```
+
+**Windows quick start**: Double-click `start.bat` or run in PowerShell:
+
+```powershell
+.\start.ps1
+```
+
+**Manual CLI invocation**:
+
+```bash
+./target/release/devhub \
+  --config config.json \
+  --db project.db \
+  --static-root . \
+  --port 8443
+```
+
+CLI flags and environment variables:
+
+| Flag | Environment Variable | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--config` | `DEVHUB_CONFIG` | `config.json` | Path to `config.json`; relative TLS/key paths resolve against its parent directory |
+| `--port` | — | From `config.json` (`8443`) | Override HTTPS port; retries up to 10 consecutive ports if occupied |
+| `--db` | `DEVHUB_DB_PATH` | `project.db` next to config | Path to SQLite database file |
+| `--static-root` | `DEVHUB_STATIC_ROOT` | Current working directory | Directory containing `index.html`, `client_credentials.js`, `favicon.svg`, `favicon.ico` |
+| `--open-browser` | — | `false` | Open the DevHub URL in the default browser after startup |
+
+#### 2.4 Upgrading from Legacy Python `project.db`
+
+The Rust binary opens existing Python-created `project.db` files losslessly:
+
+1. Stop the old `server.py` process and back up `project.db`.
+2. Start `devhub` pointing at your existing `config.json`, `certs/`, and `project.db`.
+3. All accounts, password hashes (including legacy scrypt formats), tasks, weekly reports, defects, and images are preserved without triggering default password resets.
+
+#### 2.5 First Login
+
+Only when the `users` table is empty, DevHub provisions the `bootstrap_admin` account from `config.json` (default `admin` / `admin`) with `must_change_password = 1`. The initial login requires setting a strong password (8–64 characters, no whitespace, containing letters, digits, and special characters), after which all sessions are revoked for re-authentication.
+
+---
+
+### 3. Docker Deployment & Usage
+
+The repository includes a multi-stage `Dockerfile`, `docker-compose.yml`, container default config `docker/config.docker.json`, and initialization entrypoint `docker/entrypoint.sh`:
+
+- Runs as non-root user `devhub` (UID `10001`).
+- Persists all runtime state under `/data`: `/data/config.json`, `/data/project.db`, and `/data/certs/`.
+- On first startup, automatically initializes `/data/config.json`, self-signed TLS certs, and an RSA-3072 login encryption key if absent, and reuses them across restarts.
+- Includes a built-in HTTPS `HEALTHCHECK` against `/api/auth/public-key`.
+
+#### 3.1 Docker Compose (Recommended)
+
+```bash
+docker compose up -d --build
+```
+
+Inspect status and logs:
+
+```bash
+docker compose ps
+docker compose logs -f devhub
+```
+
+Access DevHub at:
+
+- HTTPS: `https://<host-ip>:8443`
+- HTTP redirect: `http://<host-ip>:8000` (redirects `302` to HTTPS)
+
+#### 3.2 `docker build` & `docker run`
+
+```bash
+# Build image
+docker build -t devhub:latest .
+
+# Run with a named Docker volume
+docker run -d \
+  --name devhub \
+  --restart unless-stopped \
+  -p 8443:8443 \
+  -p 8000:8000 \
+  -e TZ=Asia/Shanghai \
+  -v devhub_data:/data \
+  devhub:latest
+```
+
+To bind-mount a host directory (for custom `config.json`, CA-signed TLS certs, or importing an existing `project.db`):
+
+```bash
+mkdir -p ./devhub-data/certs
+sudo chown -R 10001:10001 ./devhub-data
+
+docker run -d \
+  --name devhub \
+  --restart unless-stopped \
+  -p 8443:8443 \
+  -p 8000:8000 \
+  -e TZ=Asia/Shanghai \
+  -v "$(pwd)/devhub-data:/data" \
+  devhub:latest
+```
+
+#### 3.3 Reverse Proxy Sub-Path Deployment
+
+Set `base_url` in `config.json` to either a full public URL (`"https://example.com:9443/devhub"`) or a path prefix (`"/devhub"`). DevHub accepts both prefix-preserved and proxy-stripped paths, and redirects `/devhub` (without trailing slash) to `/devhub/` with HTTP `308`.
+
+---
+
+### 4. Configuration Reference (`config.json`)
+
+| Key | Description |
+| :--- | :--- |
+| `host` | Bind address (`127.0.0.1` for local standalone; `0.0.0.0` for Docker/LAN) |
+| `port` | HTTPS listen port (`1–65535`, default `8443`) |
+| `base_url` | Optional public base URL or path prefix (e.g. `"/devhub"`); empty string for root deployment |
+| `http_redirect_port` | Plaintext HTTP redirect port (default `8000`), or `null` to disable |
+| `bootstrap_admin` | Initial admin provisioned only when `users` is empty (`username`: 3–40 `[A-Za-z0-9_]`, `name`: 1–50 chars) |
+| `auth.token_ttl_seconds` | Bearer token TTL in seconds (default `7200`) |
+| `tls.certfile` / `tls.keyfile` | Paths to PEM TLS certificate and private key (resolved relative to `config.json`) |
+| `login_encryption.private_key_file` | Path to RSA (≥ 2048-bit PKCS#8 PEM) key for credential envelopes (separate from TLS key) |
+| `login_encryption.challenge_ttl_seconds` | One-use challenge TTL (`1–600` seconds, default `120`) |
+
+---
+
+### 5. Development & Verification
+
+```bash
+# Rust formatting, clippy lints, and full integration test suite (including WebCrypto & Python DB interop)
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+
+# Build optimized standalone binary
+cargo build --release
+
+# Frontend logic tests
+node test_frontend.cjs
+```

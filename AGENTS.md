@@ -1,41 +1,36 @@
-# DevHub 仓库协作规范（Python → Rust 重写）
+# DevHub 仓库协作规范（纯 Rust 后端）
 
-## 1. 当前目标
+## 1. 当前架构
 
-本仓库正在将现有 Python 3 后端（`server.py` 及 11 个业务模块）完整重写为单二进制 **Rust** 服务。
+本仓库已完成从 Python 3 到纯 **Rust** 单二进制服务的完整重写并清理了旧 `.py` 文件。
 
-- 详细架构、模块映射、API 契约与分阶段路线见 `docs/rust-migration-plan.md`。
-- 在 Rust 版本完全通过全部回归与兼容性验证前，**保留现有 Python 源码与全部测试作为行为对照基线**，不要提前删除旧文件。
+- 架构设计与模块映射参考 `docs/rust-migration-plan.md`。
+- 前端静态资源（`index.html`、`client_credentials.js`、`favicon.svg`、`favicon.ico`）与 SQLite 数据格式保持完全兼容。
 
 ## 2. 云端环境与校验命令
 
-Antigravity Remote Agents 会通过 `.agents/environment.json` 自动运行 `.agents/setup-env.sh`，预装 Rust stable（`rustc` / `cargo` / `clippy` / `rustfmt`）与 Python `.venv`（含 `cryptography`）。
+Antigravity Remote Agents 会通过 `.agents/environment.json` 自动运行 `.agents/setup-env.sh`，预装 Rust stable（`rustc` / `cargo` / `clippy` / `rustfmt`）并预拉取 Cargo 依赖。
 
 - 若非交互 Shell 未自动命中 `cargo`，先执行：`source "$HOME/.cargo/env"`。
-- **Rust 校验**（建立 `Cargo.toml` 后每次阶段交付必跑）：
+- **Rust 校验**（每次修改必跑）：
   ```bash
   cargo fmt --check
   cargo clippy --all-targets -- -D warnings
   cargo test
   ```
-- **Python 基线测试**（对照现有行为）：
-  ```bash
-  .venv/bin/python -m unittest discover -p "test_*.py" -v
-  ```
 - **前端逻辑测试**：
   ```bash
   node test_frontend.cjs
   ```
-  > 注：基线 commit `befe3424` 在 `index.html` 引入 `__DEVHUB_BASE_PATH_JSON__` 后未同步更新 `test_frontend.cjs` 的测试桩，Phase 0 修复或适配时需保持前端实际运行时语义不变。
 
 ## 3. 不可破坏的兼容性契约
 
 1. **SQLite 兼容**：
-   - 使用相同数据库文件 `project.db`，开启 `PRAGMA foreign_keys = ON`。
-   - 保持现有全部表名、字段名、约束、索引、触发器（`user_roles_insert`、`user_roles_primary_update`）及幂等旧库升级逻辑，能够无损打开现有 Python 版创建的 `project.db`。
+   - 使用 `project.db`，开启 `PRAGMA foreign_keys = ON`。
+   - 保持现有全部表名、字段名、约束、索引、触发器（`user_roles_insert`、`user_roles_primary_update`）及幂等旧库升级逻辑，能够无损打开旧版 `project.db`。
 2. **配置与启动兼容**：
    - 完整兼容 `config.json`（`host`、`port`、`base_url`、`http_redirect_port`、`bootstrap_admin`、`auth.token_ttl_seconds`、`tls`、`login_encryption`）及相对配置文件目录的路径解析规则。
-   - 支持 `--config`、`--port`、`--open-browser` 及端口占用顺延最多 10 个端口的启动行为。
+   - 支持 `--config`、`--port`、`--db`、`--static-root`、`--open-browser`、端口占用顺延最多 10 个端口，以及内置 `generate-cert` / `generate-login-key` 子命令。
 3. **安全协议与前端零改动互通**：
    - 密码哈希格式：`scrypt$16384$8$5$<16B-salt-hex>$<64B-digest-hex>`（`dklen=64`），兼容验证旧 `<salt>:<digest>`（`N=16384, r=8, p=1`）并在登录成功后自动升级。
    - 登录/改密/账号重置密文信封必须与 `client_credentials.js`（Web Crypto API）100% 互通：`RSA-OAEP-SHA256`（PKCS#8 PEM >= 2048 bit，下发 DER SPKI Base64）+ `AES-256-GCM`（12 字节 IV，AAD 为 `challenge_id` UTF-8 字节），`challenge_id` 一次性消费即删。

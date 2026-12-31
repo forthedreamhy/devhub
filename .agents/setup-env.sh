@@ -39,7 +39,8 @@ else
   fi
 fi
 
-# Persist Cargo PATH for login and interactive shells
+# Persist Cargo PATH for login, interactive, and non-interactive shells
+sed -i '/case \$- in/,/esac/d' "$HOME/.bashrc" 2>/dev/null || true
 for rc in "$HOME/.profile" "$HOME/.bashrc"; do
   if [ -f "$CARGO_HOME/env" ] && ! grep -qs '\.cargo/env' "$rc" 2>/dev/null; then
     printf '\n[ -f "%s/env" ] && . "%s/env"\n' "$CARGO_HOME" "$CARGO_HOME" >> "$rc"
@@ -59,11 +60,11 @@ if [ -d "$CARGO_HOME/bin" ]; then
   done
 fi
 
-# 3. Prepare Python virtual environment for legacy Python reference tests
-if command -v python3 >/dev/null 2>&1; then
+# 3. Optional Python virtual environment only when requirements.txt exists
+if [ -f requirements.txt ] && command -v python3 >/dev/null 2>&1; then
   if [ ! -x .venv/bin/python ] || ! .venv/bin/python -m pip --version >/dev/null 2>&1; then
     rm -rf .venv
-    echo "[devhub env-setup] Creating .venv for Python baseline tests..."
+    echo "[devhub env-setup] Creating .venv..."
     python3 -m venv .venv || rm -rf .venv
   fi
   if [ -x .venv/bin/python ] && .venv/bin/python -m pip --version >/dev/null 2>&1; then
@@ -73,10 +74,6 @@ if command -v python3 >/dev/null 2>&1; then
     echo "[devhub env-setup] Creating .venv with uv..."
     rm -rf .venv
     uv venv .venv && uv pip install --python .venv/bin/python -r requirements.txt
-  else
-    echo "[devhub env-setup] Fallback: installing requirements.txt for user Python..."
-    python3 -m pip install --quiet --user --break-system-packages -r requirements.txt \
-      || python3 -m pip install --quiet --user -r requirements.txt || true
   fi
 fi
 
@@ -91,12 +88,6 @@ rustc --version
 cargo --version
 cargo clippy --version || true
 rustfmt --version || true
-if [ -x .venv/bin/python ]; then
-  .venv/bin/python --version
-  .venv/bin/python -c "import cryptography; print('cryptography', cryptography.__version__)" || true
-elif command -v python3 >/dev/null 2>&1; then
-  python3 --version
-fi
 if command -v node >/dev/null 2>&1; then
   node --version
 else

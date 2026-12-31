@@ -2,13 +2,15 @@
 const fs = require('node:fs');
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
-const html = fs.readFileSync('index.html', 'utf8');
+const html = fs.readFileSync('index.html', 'utf8')
+  .replaceAll('__DEVHUB_BASE_PATH__', '')
+  .replaceAll('__DEVHUB_BASE_PATH_JSON__', JSON.stringify(''));
 const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 new vm.Script(script);
 
 function element() {
   return {
-    value: '', textContent: '', innerHTML: '', style: {}, dataset: {},
+    value: '', textContent: '', innerHTML: '', style: {}, dataset: {}, children: [], isConnected: true,
     offsetWidth: 200, offsetHeight: 80,
     classList: {
       values: new Set(),
@@ -17,7 +19,9 @@ function element() {
     },
     focus() {}, addEventListener() {}, setAttribute(key, value) { this[key] = value; },
     removeAttribute(key) { delete this[key]; },
+    closest() { return null; }, matches() { return false; }, remove() {}, insertAdjacentElement() {},
     querySelector() { return this.button || (this.button = element()); },
+    querySelectorAll() { return []; },
     getBoundingClientRect() { return {left: 10, bottom: 50}; },
   };
 }
@@ -29,11 +33,14 @@ const right = element();
 const documentHandlers=new Map();
 const context = vm.createContext({
   console, Intl, Date, String, Number, Object,
+  MutationObserver: class { observe() {} disconnect() {} },
+  requestAnimationFrame(cb) { cb(); return 1; },
   FormData: class { constructor(target) { this.data = target.data || {}; } get(key) { return this.data[key] ?? null; } getAll(key) { return this.data[key] || []; } },
   setTimeout() {return 1;}, clearTimeout() {}, setInterval(){return 1;}, clearInterval(){}, localStorage:{data:new Map(),getItem(key){return this.data.get(key)||null},setItem(key,value){this.data.set(key,String(value))}}, sessionStorage:{data:new Map(),getItem(key){return this.data.get(key)||null},setItem(key,value){this.data.set(key,String(value))},removeItem(key){this.data.delete(key)}}, location: {hash: ''},
   window: {innerWidth: 1000, innerHeight: 700, addEventListener() {}},
   document: {
     body:element(),
+    createElement: () => element(),
     getElementById: get,
     querySelectorAll: selector => selector === '[data-view]' ? navs : selector === '.adminOnly' ? restricted : [],
     querySelector: selector => selector==='.rightcol'?right:null, addEventListener(name,handler){if(!documentHandlers.has(name))documentHandlers.set(name,[]);documentHandlers.get(name).push(handler)},
@@ -182,7 +189,7 @@ assert(get('tasks').innerHTML.includes('维护时间为空或早于通知发布'
 vm.runInContext('updateTask(1,77)',context);
 assert.equal(get('modalTitle').textContent,'提交进度汇报');
 assert(get('modalbody').innerHTML.includes('本轮汇报'));
-assert(get('modalbody').innerHTML.includes('name="up_note" rows="3" required'));
+assert(get('modalbody').innerHTML.includes('name="up_note" rows="3" maxlength="200"'));
 get('filter').value='待汇报';vm.runInContext('render()',context);
 assert.equal(get('taskCount').textContent,'1 项');
 vm.runInContext("state.user={id:1,name:'管理员',role:'admin'};publishReport(1)",context);
@@ -191,7 +198,7 @@ assert(get('modalbody').innerHTML.includes('name="due_at"'));
 assert(get('modalbody').innerHTML.includes('value="1" selected'));
 assert(html.includes('class="devhub-wordmark"'));
 assert(!html.includes('class="login-wordmark">LOGIN'));
-assert(html.includes('href="/favicon.ico?v=3"'));
+assert(html.includes('href="favicon.ico?v=3"'));
 vm.runInContext("$('sidebarToggle').onclick()",context);
 assert(context.document.body.classList.values.has('sidebar-collapsed'));
 assert.equal(context.localStorage.getItem('development-management.sidebarCollapsed'),'1');
@@ -279,14 +286,15 @@ assert.equal(get('modal').style.display,'grid');
 assert.equal(get('modal').onclick,undefined);
 vm.runInContext("$('close').onclick()",context);assert.equal(get('modal').style.display,'none');
 assert(!html.includes('id="cancel"'));
-vm.runInContext(`state.user={id:1,name:'管理员',role:'admin'};state.bug_projects=[{id:1,name:'项目甲'}];state.bug_modules=[{id:11,project_id:1,name:'账号模块'}];state.bug_users=[{id:2,name:'张三',role:'dev'},{id:5,name:'测试人员',role:'test'},{id:6,name:'需求人员',role:'product'}];state.bugs=[{id:3,project_id:1,module_id:11,title:'登录异常',description:'复现步骤',severity:'严重',status:'待处理',resolution:'',due_date:null,created_by:1,created_at:'2026-10-26T00:00:00',updated_at:'2026-10-26T00:00:00',assignees:[{id:2,name:'张三',role:'研发人员',assignment_role:'developer'},{id:5,name:'测试人员',role:'测试人员',assignment_role:'tester'}],can_edit:true,can_process:true,can_close:true,can_delete:true}];`,context);
+vm.runInContext(`state.user={id:1,name:'管理员',role:'admin'};state.bug_projects=[{id:1,name:'项目甲'}];state.bug_modules=[{id:11,project_id:1,name:'账号模块'}];state.bug_users=[{id:2,name:'张三',role:'dev'},{id:5,name:'测试人员',role:'test'},{id:6,name:'需求人员',role:'product'}];state.bugs=[{id:3,project_id:1,module_id:11,title:'登录异常',description:'复现步骤',severity:'严重',status:'待处理',resolution:'',due_date:null,created_by:1,created_at:'2026-10-26T00:00:00',updated_at:'2026-10-26T00:00:00',assignees:[{id:2,name:'张三',role:'研发人员',assignment_role:'developer'},{id:5,name:'测试人员',role:'测试人员',assignment_role:'tester'}],can_edit:true,can_process:true,can_develop:true,can_close:true,can_delete:true}];`,context);
 context.location.hash='#bugs';vm.runInContext('render()',context);
 assert.equal(get('pageTitle').textContent,'缺陷管理');
 assert(!get('bugsPanel').classList.values.has('hide'));
 assert(get('bugRows').innerHTML.includes('登录异常'));
 assert(get('bugRows').innerHTML.includes('deleteBug(3)'));
 vm.runInContext('openBugForm(state.bugs[0])',context);
-assert(get('modalbody').innerHTML.includes('name="testers"'));
+assert(get('modalbody').innerHTML.includes('name="developers"'));
+assert(!get('modalbody').innerHTML.includes('name="testers"'));
 assert(get('modalbody').innerHTML.includes('研发人员'));
 assert(!get('modalbody').innerHTML.includes('需求人员'));
 vm.runInContext("state.user={id:2,name:'张三',role:'dev'};state.bugs[0].can_edit=false;state.bugs[0].can_close=false;state.bugs[0].can_delete=false;openBugForm(state.bugs[0])",context);
