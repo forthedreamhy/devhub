@@ -4,7 +4,6 @@
 
 本仓库已完成从 Python 3 到纯 **Rust** 单二进制服务的完整重写并清理了旧 `.py` 文件。
 
-- 架构设计与模块映射参考 `docs/rust-migration-plan.md`。
 - 前端静态资源（`index.html`、`client_credentials.js`、`favicon.svg`、`favicon.ico`）与 SQLite 数据格式保持完全兼容。
 
 ## 2. 云端环境与校验命令

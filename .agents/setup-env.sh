@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-echo "[devhub env-setup] Starting cloud environment setup (Rust + Python/Node baseline)..."
+echo "[devhub env-setup] Starting cloud environment setup (Rust + Node)..."
 
 run_privileged() {
   if [ "$(id -u)" -eq 0 ]; then
@@ -60,24 +60,7 @@ if [ -d "$CARGO_HOME/bin" ]; then
   done
 fi
 
-# 3. Optional Python virtual environment only when requirements.txt exists
-if [ -f requirements.txt ] && command -v python3 >/dev/null 2>&1; then
-  if [ ! -x .venv/bin/python ] || ! .venv/bin/python -m pip --version >/dev/null 2>&1; then
-    rm -rf .venv
-    echo "[devhub env-setup] Creating .venv..."
-    python3 -m venv .venv || rm -rf .venv
-  fi
-  if [ -x .venv/bin/python ] && .venv/bin/python -m pip --version >/dev/null 2>&1; then
-    echo "[devhub env-setup] Installing requirements.txt into .venv..."
-    .venv/bin/python -m pip install --quiet --disable-pip-version-check -r requirements.txt
-  elif command -v uv >/dev/null 2>&1; then
-    echo "[devhub env-setup] Creating .venv with uv..."
-    rm -rf .venv
-    uv venv .venv && uv pip install --python .venv/bin/python -r requirements.txt
-  fi
-fi
-
-# 4. Pre-fetch Cargo crates once Cargo.toml exists
+# 3. Pre-fetch Cargo crates once Cargo.toml exists
 if [ -f Cargo.toml ]; then
   echo "[devhub env-setup] Pre-fetching Cargo dependencies..."
   cargo fetch
