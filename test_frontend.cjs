@@ -173,6 +173,8 @@ assert(!get('managedProjects').innerHTML.includes('deleteProject('));
 assert.equal(get('pageTitle').textContent, '项目管理');
 context.location.hash = '#updates';
 vm.runInContext('render()', context);
+assert(!get('records').innerHTML.includes('已完成登录')); // Project 2 is currently active from viewProject(2).
+vm.runInContext("setGlobalProject('',true)", context);
 assert(get('records').innerHTML.includes('已完成登录'));
 get('recordSearch').value = '不存在';
 vm.runInContext('renderRecords()', context);
@@ -688,4 +690,116 @@ console.log('PASS: dropdown multiselect/search, X-only modal dismissal, weekly d
   await vm.runInContext('exportBugs()',context);
   assert.equal(get('sessionExpired').style.display,'grid');
   console.log('PASS: Wave 4 defect UX (default open tab, mine toggle, inline quick-add, dev chips, save-and-continue, 1-click pass without double confirm, #bugs/:id deep link, and defect Excel export).');
+
+  // Wave 5 UX: top-level global project switcher, 3-checkbox direct severity, and hierarchical module tree + YAML import/export
+  context.document.createElement = () => element();
+  vm.runInContext(`
+    expiredPrompt=false;
+    state.user={id:5,name:'测试人员',role:'test',roles:['test']};
+    state.projects=[{id:1,name:'电商中台',description:''},{id:2,name:'客服系统',description:''},{id:3,name:'默认项目',description:''}];
+    state.bug_projects=[...state.projects];
+    state.modules=[
+      {id:101,project_id:1,parent_id:null,sort_order:1,name:'订单中心',label:'订单中心',depth:0,description:'订单核心'},
+      {id:102,project_id:1,parent_id:101,sort_order:1,name:'订单中心 / 订单列表',label:'订单列表',depth:1,description:''},
+      {id:103,project_id:1,parent_id:102,sort_order:1,name:'订单中心 / 订单列表 / 退款售后',label:'退款售后',depth:2,description:''},
+      {id:201,project_id:2,parent_id:null,sort_order:1,name:'工单系统',label:'工单系统',depth:0,description:''}
+    ];
+    state.bug_modules=[...state.modules];
+    state.tasks=[
+      {id:31,title:'订单重构',project_id:1,module_id:102,description:'',status:'进行中',start_date:'2026-10-01',end_date:'2026-11-01',progress:40,assignees:[{id:5,name:'测试人员',role:'验收人'}],updates:[{id:1,name:'张三',percent:40,note:'订单进度',update_date:'2026-10-26',created_at:'2026-10-26T10:00:00'}]},
+      {id:32,title:'客服接入',project_id:2,module_id:201,description:'',status:'进行中',start_date:'2026-10-01',end_date:'2026-11-01',progress:70,assignees:[{id:5,name:'测试人员',role:'验收人'}],updates:[{id:2,name:'李四',percent:70,note:'客服进度',update_date:'2026-10-26',created_at:'2026-10-26T11:00:00'}]}
+    ];
+    state.bugs=[
+      {id:51,project_id:1,module_id:103,title:'退款按钮报错',description:'',severity:'严重',status:'待处理',resolution:'',due_date:null,image_count:0,created_by:5,created_at:'2026-10-26T10:00:00',updated_at:'2026-10-26T10:00:00',assignees:[{id:2,name:'张三',role:'研发人员'}],can_edit:true,can_process:true,can_develop:false,can_close:true,can_delete:false},
+      {id:52,project_id:2,module_id:201,title:'工单搜索超时',description:'',severity:'一般',status:'待处理',resolution:'',due_date:null,image_count:0,created_by:5,created_at:'2026-10-26T10:00:00',updated_at:'2026-10-26T10:00:00',assignees:[{id:2,name:'张三',role:'研发人员'}],can_edit:true,can_process:true,can_develop:false,can_close:true,can_delete:false}
+    ];
+    activeProjectId='';
+    $('search').value='';$('recordSearch').value='';$('recordTask').value='';$('filter').value='全部';$('moduleFilter').value='';
+    localStorage.setItem(activeProjectKey(),'');
+    initActiveProjectOnLoad();
+    render();
+  `,context);
+  // Auto-selects first real project (ignoring 默认项目), scopes tasks/records/bugs, and hides project dropdown in quick-add & new-bug/new-task forms
+  assert.equal(vm.runInContext('activeProjectId',context),'1');
+  assert.equal(get('globalProjectSelect').value,'1');
+  assert(get('tasks').innerHTML.includes('订单重构'));
+  assert(!get('tasks').innerHTML.includes('客服接入'));
+  assert(get('records').innerHTML.includes('订单进度'));
+  assert(!get('records').innerHTML.includes('客服进度'));
+  assert(get('bugRows').innerHTML.includes('退款按钮报错'));
+  assert(!get('bugRows').innerHTML.includes('工单搜索超时'));
+  assert(get('bugQuickProject').classList.values.has('hide'));
+  assert(get('bugQuickSeverityGroup').innerHTML.includes('name="quick_severity"'));
+  assert(get('bugQuickSeverityGroup').innerHTML.includes('bug-sev-chip'));
+  assert(get('bugQuickModule').innerHTML.includes('└ 订单列表'));
+  assert(get('bugQuickModule').innerHTML.includes('└ 退款售后'));
+
+  // Clicking 3-check severity chip in quick-add syncs hidden #bugQuickSeverity
+  vm.runInContext("syncSeverityGroup({name:'quick_severity',value:'轻微',checked:true})",context);
+  assert.equal(get('bugQuickSeverity').value,'轻微');
+
+  // New bug modal uses hidden project_id (no project <select>), 3 direct severity radio checkboxes (no severity <select>), indented modules, and inline module manager button
+  vm.runInContext('openBugForm(null,false)',context);
+  const newBugHtml=get('modalbody').innerHTML;
+  assert(newBugHtml.includes('type="hidden" name="project_id" value="1"'));
+  assert(!newBugHtml.includes('<select name="project_id"'));
+  assert(!newBugHtml.includes('<select name="severity"'));
+  assert(newBugHtml.includes('type="radio" name="severity" value="严重"'));
+  assert(newBugHtml.includes('type="radio" name="severity" value="一般"'));
+  assert(newBugHtml.includes('type="radio" name="severity" value="轻微"'));
+  assert(newBugHtml.includes('└ 订单列表'));
+  assert(newBugHtml.includes('openCurrentBugModuleManager()'));
+
+  // New task modal opened via button also uses current global project with no project dropdown
+  vm.runInContext("state.user={id:1,name:'管理员',role:'admin',roles:['admin']};$('newTask').onclick()",context);
+  assert(get('modalbody').innerHTML.includes('type="hidden" id="taskProjectSelect" name="project_id" value="1"'));
+  assert(get('modalbody').innerHTML.includes('当前项目：<b>电商中台</b>'));
+
+  // Switching global project to 2 scopes workspace to Project 2 and resetting filters keeps active project
+  vm.runInContext("state.user={id:5,name:'测试人员',role:'test',roles:['test']};setGlobalProject('2')",context);
+  assert.equal(vm.runInContext('activeProjectId',context),'2');
+  assert(get('bugRows').innerHTML.includes('工单搜索超时'));
+  assert(!get('bugRows').innerHTML.includes('退款按钮报错'));
+  assert(get('tasks').innerHTML.includes('客服接入'));
+  vm.runInContext('resetBugFilters();resetTaskFilters()',context);
+  assert.equal(get('bugProjectFilter').value,'2');
+  assert.equal(get('projectFilter').value,'2');
+  assert.equal(get('toast').textContent,'当前项目：客服系统');
+
+  // Hierarchical module maintenance modal (tree & YAML tabs) + client-side YAML parser validation + import API submission
+  const parsedOk=vm.runInContext("parseModuleYamlPreview('# 示例\\n系统管理:\\n  - 菜单管理: 配置菜单\\n  - 角色权限: [新增, 编辑]\\n订单中心:\\n- 列表\\n')",context);
+  assert.equal(parsedOk.ok,true);
+  assert.equal(parsedOk.items.length,7);
+  assert.equal(parsedOk.items[3].path,'系统管理 / 角色权限 / 新增');
+  assert.equal(parsedOk.items[6].path,'订单中心 / 列表');
+  const parsedSlashErr=vm.runInContext("parseModuleYamlPreview('A/B:\\n  - 子项')",context);
+  assert.equal(parsedSlashErr.ok,false);
+  assert(parsedSlashErr.error.includes('第 1 行'));
+  const parsedDupErr=vm.runInContext("parseModuleYamlPreview('订单:\\n  - 列表\\n  - 列表')",context);
+  assert.equal(parsedDupErr.ok,false);
+  assert(parsedDupErr.error.includes('重复'));
+
+  vm.runInContext("manageModules(1,'tree')",context);
+  assert(get('modalTitle').textContent.includes('电商中台'));
+  assert(get('modalbody').innerHTML.includes('editModule(1,null,101)'));
+  assert(get('modalbody').innerHTML.includes('退款售后'));
+
+  // Plain dev sees read-only module tree (no + 子模块 / 删除 buttons)
+  vm.runInContext("state.user={id:2,name:'张三',role:'dev',roles:['dev']};manageModules(1,'tree')",context);
+  assert(!get('modalbody').innerHTML.includes('deleteModule('));
+  assert(!get('modalbody').innerHTML.includes('＋ 新建顶级模块'));
+
+  // Tester switches to YAML tab, sees live preview, and imports via POST /api/projects/1/modules/import
+  let importReq=null;
+  context.fetch=async(url,options)=>{importReq={url,body:JSON.parse(options.body)};return {ok:true,json:async()=>({ok:true,created:2,updated:1,deleted:0,total:3})}};
+  vm.runInContext("state.user={id:5,name:'测试人员',role:'test',roles:['test']};load=async()=>{};manageModules(1,'yaml');$('moduleYamlInput').value='订单中心:\\n  - 订单列表\\n  - 发票管理\\n';refreshModuleYamlPreview();",context);
+  assert(get('moduleYamlPreview').innerHTML.includes('发票管理'));
+  const importForm=element();importForm.data={yaml_mode:'replace'};
+  context.importEvent={preventDefault(){},target:importForm};
+  await vm.runInContext("$('taskForm').onsubmit(importEvent)",context);
+  assert.equal(importReq.url,'/api/projects/1/modules/import');
+  assert.equal(importReq.body.mode,'replace');
+  assert(importReq.body.yaml.includes('发票管理'));
+  assert(get('toast').textContent.includes('新增 2'));
+  console.log('PASS: Wave 5 UX (top-level global project switcher, 3-checkbox direct severity, hierarchical module dropdowns, tree CRUD, and YAML import/export).');
 })().catch(error=>{console.error(error);process.exitCode=1});

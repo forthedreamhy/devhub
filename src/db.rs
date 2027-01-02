@@ -203,6 +203,27 @@ pub fn init_db_conn(db: &Connection, config: &AppConfig) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     }
 
+    let module_cols = table_columns(db, "modules").map_err(|e| e.to_string())?;
+    if !module_cols.contains("parent_id") {
+        db.execute(
+            "ALTER TABLE modules ADD COLUMN parent_id INTEGER REFERENCES modules(id) ON DELETE SET NULL",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    if !module_cols.contains("sort_order") {
+        db.execute(
+            "ALTER TABLE modules ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS modules_project_parent ON modules(project_id, parent_id, sort_order, id)",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+
     let user_cols = table_columns(db, "users").map_err(|e| e.to_string())?;
     if !user_cols.contains("deleted_at") {
         db.execute("ALTER TABLE users ADD COLUMN deleted_at TEXT", [])

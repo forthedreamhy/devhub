@@ -1138,30 +1138,14 @@ async fn get_data(
                 .filter_map(|p| p.get("id").and_then(Value::as_i64))
                 .collect();
 
-            let modules: Vec<Value> = {
-                let mut stmt = conn.prepare_cached(
-                    "SELECT id, project_id, name, description FROM modules ORDER BY id",
-                )?;
-                let out = stmt
-                    .query_map([], |r| {
-                        let pid: i64 = r.get(1)?;
-                        Ok((
-                            pid,
-                            json!({
-                                "id": r.get::<_, i64>(0)?,
-                                "project_id": pid,
-                                "name": r.get::<_, String>(2)?,
-                                "description": r.get::<_, String>(3)?,
-                            }),
-                        ))
-                    })?
-                    .collect::<Result<Vec<_>, _>>()?
-                    .into_iter()
-                    .filter(|(pid, _)| project_ids.contains(pid))
-                    .map(|(_, v)| v)
-                    .collect();
-                out
-            };
+            let modules: Vec<Value> = crate::module_tree::fetch_all_modules_sorted(conn)?
+                .into_iter()
+                .filter(|m| {
+                    m.get("project_id")
+                        .and_then(Value::as_i64)
+                        .is_some_and(|pid| project_ids.contains(&pid))
+                })
+                .collect();
 
             let managed_projects: Vec<Value> = {
                 let mut stmt = conn.prepare_cached(

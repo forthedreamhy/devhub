@@ -12,6 +12,7 @@ pub mod crypto;
 pub mod db;
 pub mod defects;
 pub mod http;
+pub mod module_tree;
 pub mod password_policy;
 pub mod reporting;
 pub mod roles;

@@ -1804,3 +1804,269 @@ async fn defects_relaxed_rules_and_xlsx_export() {
     assert!(open_sheet.contains(&format!("BUG-{bug2_id:04}")));
     assert!(!open_sheet.contains(&format!("BUG-{bug1_id:04}")));
 }
+
+#[tokio::test]
+async fn hierarchical_modules_yaml_import_export_and_subtree_ops() {
+    let app = TestApp::seeded().await;
+    let admin = app.admin_token.clone();
+    let dev_id = app.dev1_id;
+    let dev = app.login_ok("zhangsan", "Member123!").await;
+    let tester = app.login_ok("zhaoliu", "Member123!").await;
+    let (_, product) = app
+        .create_user("mod_prod1", "需求一", json!(["product"]))
+        .await;
+
+    // Unit-level parser checks (nested maps, '-' lists, 0-indent lists, inline flow arrays, comments, error cases)
+    let parsed = devhub::module_tree::parse_yaml_tree(
+        "\u{feff}# 顶层注释\n订单中心: 订单主流程\n  - 订单列表: [待支付, 待发货]\n  - 售后退款\n基础设置:\n- 参数配置 # 0缩进列表\n- \"日志: 审计\"\n",
+    )
+    .expect("valid yaml tree");
+    assert_eq!(parsed.len(), 8);
+    assert_eq!(parsed[0].full_path, "订单中心");
+    assert_eq!(parsed[0].description, "订单主流程");
+    assert_eq!(parsed[2].full_path, "订单中心 / 订单列表 / 待支付");
+    assert_eq!(parsed[2].depth, 2);
+    assert_eq!(parsed[6].full_path, "基础设置 / 参数配置");
+    assert_eq!(parsed[7].full_path, "基础设置 / 日志: 审计");
+
+    // Reject slash, duplicate path, depth > 6, empty input
+    assert!(devhub::module_tree::parse_yaml_tree("   # only comment\n").is_err());
+    assert!(devhub::module_tree::parse_yaml_tree("A/B:\n  - 子模块").is_err());
+    assert!(devhub::module_tree::parse_yaml_tree("订单:\n  - 列表\n  - 列表").is_err());
+    assert!(devhub::module_tree::parse_yaml_tree(
+        "L1:\n  L2:\n    L3:\n      L4:\n        L5:\n          L6:\n            - L7"
+    )
+    .is_err());
+
+    let (_, proj_res) = app
+        .post(
+            "/api/projects",
+            Some(&admin),
+            json!({ "name": "核心交易系统", "description": "独立维护模块树" }),
+        )
+        .await;
+    let pid = proj_res["id"].as_i64().unwrap();
+
+    // 1. Plain dev cannot mutate modules (403), while tester/product/admin can
+    assert_eq!(
+        app.post(
+            &format!("/api/projects/{pid}/modules"),
+            Some(&dev),
+            json!({ "name": "越权模块", "description": "" }),
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        app.post(
+            &format!("/api/projects/{pid}/modules/import"),
+            Some(&dev),
+            json!({ "yaml": "越权:\n  - 子项", "mode": "merge" }),
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+
+    // 2. Tester manually builds a 3-level tree, including identical leaf name ("列表") under two distinct parents
+    let (st, root_a) = app
+        .post(
+            &format!("/api/projects/{pid}/modules"),
+            Some(&tester),
+            json!({ "name": "订单中心", "description": "订单域" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let root_a_id = root_a["id"].as_i64().unwrap();
+
+    let (st, child_a) = app
+        .post(
+            &format!("/api/projects/{pid}/modules"),
+            Some(&tester),
+            json!({ "name": "列表", "parent_id": root_a_id, "description": "订单列表" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let child_a_id = child_a["id"].as_i64().unwrap();
+
+    let (st, grand_a) = app
+        .post(
+            &format!("/api/projects/{pid}/modules"),
+            Some(&product),
+            json!({ "name": "导出", "parent_id": child_a_id, "description": "Excel导出" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let grand_a_id = grand_a["id"].as_i64().unwrap();
+
+    let (_, root_b) = app
+        .post(
+            &format!("/api/projects/{pid}/modules"),
+            Some(&tester),
+            json!({ "name": "基础设置", "description": "" }),
+        )
+        .await;
+    let root_b_id = root_b["id"].as_i64().unwrap();
+
+    // Same leaf name "列表" under different parent succeeds!
+    let (st, child_b) = app
+        .post(
+            &format!("/api/projects/{pid}/modules"),
+            Some(&tester),
+            json!({ "name": "列表", "parent_id": root_b_id, "description": "基础列表" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let child_b_id = child_b["id"].as_i64().unwrap();
+
+    // Duplicate sibling under same parent -> 409
+    assert_eq!(
+        app.post(
+            &format!("/api/projects/{pid}/modules"),
+            Some(&tester),
+            json!({ "name": "列表", "parent_id": root_a_id, "description": "" }),
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+
+    // Verify /api/data returns DFS pre-order with parent_id, label, depth
+    let (_, data) = app.get("/api/data", Some(&admin)).await;
+    let mods: Vec<&serde_json::Value> = data["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["project_id"] == pid)
+        .collect();
+    let paths: Vec<&str> = mods.iter().map(|m| m["name"].as_str().unwrap()).collect();
+    assert_eq!(
+        paths,
+        vec![
+            "订单中心",
+            "订单中心 / 列表",
+            "订单中心 / 列表 / 导出",
+            "基础设置",
+            "基础设置 / 列表",
+        ]
+    );
+    assert_eq!(mods[2]["label"], "导出");
+    assert_eq!(mods[2]["depth"], 2);
+    assert_eq!(mods[2]["parent_id"], child_a_id);
+
+    // Attach a bug to grandchild module to verify ID preservation across rename & YAML merge
+    let (st, bug_res) = app
+        .post(
+            "/api/bugs",
+            Some(&tester),
+            json!({
+                "project_id": pid,
+                "module_id": grand_a_id,
+                "title": "导出偶发超时",
+                "severity": "严重",
+                "developers": [dev_id],
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let bug_id = bug_res["id"].as_i64().unwrap();
+
+    // 3. Rename parent module -> cascades full_path to child and grandchild atomically
+    assert_eq!(
+        app.post(
+            &format!("/api/modules/{root_a_id}"),
+            Some(&tester),
+            json!({ "name": "交易订单", "description": "新订单域" }),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    // Moving parent under its own grandchild -> 400 cycle error
+    assert_eq!(
+        app.post(
+            &format!("/api/modules/{root_a_id}"),
+            Some(&tester),
+            json!({ "name": "交易订单", "description": "新订单域", "parent_id": grand_a_id }),
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+
+    let (_, after_rename) = app.get("/api/data", Some(&admin)).await;
+    let renamed_grand = after_rename["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == grand_a_id)
+        .unwrap();
+    assert_eq!(renamed_grand["name"], "交易订单 / 列表 / 导出");
+
+    // 4. Export YAML (allowed even for plain dev!) & verify round-trip re-import in merge mode is idempotent
+    let (exp_st, exp_json) = app
+        .get(&format!("/api/projects/{pid}/modules/export"), Some(&dev))
+        .await;
+    assert_eq!(exp_st, StatusCode::OK);
+    assert_eq!(exp_json["project_name"], "核心交易系统");
+    let exported_yaml = exp_json["yaml"].as_str().unwrap().to_string();
+    assert!(exported_yaml.contains("交易订单"));
+    assert!(exported_yaml.contains("导出"));
+
+    let (rt_st, rt_json) = app
+        .post(
+            &format!("/api/projects/{pid}/modules/import"),
+            Some(&tester),
+            json!({ "yaml": exported_yaml, "mode": "merge" }),
+        )
+        .await;
+    assert_eq!(rt_st, StatusCode::OK);
+    assert_eq!(rt_json["created"], 0);
+    assert_eq!(rt_json["deleted"], 0);
+
+    // 5. Merge import adds new branch while keeping grand_a_id & bug link intact
+    let merge_yaml =
+        "交易订单:\n  列表:\n    - 导出: 升级导出说明\n    - 筛选\n用户中心:\n  - 登录认证\n";
+    let (m_st, m_json) = app
+        .post(
+            &format!("/api/projects/{pid}/modules/import"),
+            Some(&tester),
+            json!({ "yaml": merge_yaml, "mode": "merge" }),
+        )
+        .await;
+    assert_eq!(m_st, StatusCode::OK);
+    assert_eq!(m_json["created"], 3); // 筛选, 用户中心, 登录认证
+    assert_eq!(m_json["deleted"], 0);
+    let (_, bug_after_merge) = app.get(&format!("/api/bugs/{bug_id}"), Some(&tester)).await;
+    assert_eq!(bug_after_merge["module_id"], grand_a_id);
+
+    // 6. Replace import removes omitted branches (基础设置 + 基础设置 / 列表 + 交易订单 / 列表 / 导出),
+    // while keeping the bug alive with module_id = null
+    let replace_yaml = "交易订单:\n  - 结算单\n";
+    let (r_st, r_json) = app
+        .post(
+            &format!("/api/projects/{pid}/modules/import"),
+            Some(&product),
+            json!({ "yaml": replace_yaml, "mode": "replace" }),
+        )
+        .await;
+    assert_eq!(r_st, StatusCode::OK);
+    assert_eq!(r_json["total"], 2);
+    assert!(r_json["deleted"].as_u64().unwrap() >= 5);
+    let (_, bug_after_replace) = app.get(&format!("/api/bugs/{bug_id}"), Some(&tester)).await;
+    assert!(bug_after_replace["module_id"].is_null());
+    assert_eq!(bug_after_replace["title"], "导出偶发超时");
+
+    // 7. Subtree delete removes parent and child atomically (child_b_id already removed, delete root_a_id)
+    let (d_st, d_json) = app
+        .post(
+            &format!("/api/modules/{root_a_id}/delete"),
+            Some(&tester),
+            json!({}),
+        )
+        .await;
+    assert_eq!(d_st, StatusCode::OK);
+    assert_eq!(d_json["deleted"], 2);
+    let _ = child_b_id;
+}

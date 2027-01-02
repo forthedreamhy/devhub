@@ -319,21 +319,7 @@ pub fn data(conn: &Connection, user: &AuthUser) -> rusqlite::Result<Map<String, 
         rows
     };
 
-    let bug_modules: Vec<Value> = {
-        let mut stmt = conn
-            .prepare_cached("SELECT id, project_id, name, description FROM modules ORDER BY id")?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok(json!({
-                    "id": r.get::<_, i64>(0)?,
-                    "project_id": r.get::<_, i64>(1)?,
-                    "name": r.get::<_, String>(2)?,
-                    "description": r.get::<_, String>(3)?,
-                }))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        rows
-    };
+    let bug_modules: Vec<Value> = crate::module_tree::fetch_all_modules_sorted(conn)?;
 
     let raw_users: Vec<(i64, String, String)> = {
         let mut stmt = conn.prepare_cached(
