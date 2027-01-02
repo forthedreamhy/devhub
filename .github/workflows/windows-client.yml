@@ -1,0 +1,58 @@
+name: Build Windows Desktop Client
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'windows-client/**'
+      - 'src/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'index.html'
+      - 'client_credentials.js'
+      - '.github/workflows/windows-client.yml'
+  pull_request:
+    paths:
+      - 'windows-client/**'
+      - 'src/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+  workflow_dispatch:
+
+jobs:
+  windows-build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check & test DevHub server (Windows)
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+
+      - name: Check & test DevHub Windows desktop client
+        working-directory: windows-client
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+
+      - name: Build Windows portable bundle (devhub-client.exe + devhub.exe)
+        shell: pwsh
+        run: |
+          .\windows-client\build-windows.ps1 -BundleServer
+          Compress-Archive -Path dist\windows\* -DestinationPath dist\DevHub-Windows-x64.zip -Force
+
+      - name: Upload Windows desktop bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DevHub-Windows-x64
+          path: dist/DevHub-Windows-x64.zip
+          if-no-files-found: error

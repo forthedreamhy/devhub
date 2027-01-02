@@ -32,6 +32,8 @@
   - SQLite **WAL 并发模式** + 16 MiB 页缓存 + 64 MiB `mmap_size` + RAII 连接池 + 复合索引 + 定时后台维护（清理过期会话/挑战、`PRAGMA optimize`、WAL 被动检查点），全量读写路由与批量周报导出零 N+1 并通过 `spawn_blocking` 与异步工作线程解耦；优雅响应 `SIGINT`/`SIGTERM` 并在退出前执行 `PRAGMA wal_checkpoint(TRUNCATE)`。
   - 静态资源启动预渲染常驻内存，SPKI 公钥与 OOXML 样式表启动预计算缓存，支持强 `ETag` / `304 Not Modified` 及全站 `gzip` / `br` 透明压缩；提供只读无状态健康探针 `GET /healthz`；Release 构建启用 Thin-LTO 与符号裁剪。
   - 后台 30 秒轻量轮询 `/api/notifications`（不打断滚动与表单输入）；支持顶栏一键刷新、密码显隐切换与实时复杂度检查清单、文本框实时字数统计、周报与新建缺陷本地草稿自动暂存与一键清空（登出自动清空）、搜索 150ms 防抖、`/` 快捷聚焦搜索框、`Ctrl+Enter` / `Cmd+Enter` 快捷提交弹窗表单及弹窗焦点自动恢复。
+- **移动端深度自适应体验**：完整适配平板与手机端（`≤ 760px` / `≤ 540px`），支持 `viewport-fit=cover` 全面屏安全区、顶栏抽屉式汉堡菜单（侧边栏滑出不挤压主内容）、状态胶囊栏单行横向滑动、手机端可折叠「⚡ 极速录入条」、三列直选严重程度勾选框、多级模块树自适应缩进与 iOS 防自动缩放输入体验。
+- **纯 Rust Windows 桌面客户端（`windows-client/`）**：独立单文件 `devhub-client.exe`（零 Electron 体积膨胀），通过本地安全回环网关（`127.0.0.1`，W3C 安全上下文保障 Web Crypto 原生运行）+ Edge/Chrome 无地址栏应用窗口（`--app`）提供类原生桌面体验：内置 **TLS 1.2+ 与 TOFU SHA-256 证书指纹固定**（告别内网自签名证书红色告警，证书异常变更时主动拦截告警）、原生 Win32 系统托盘图标与右键菜单、单实例防多开互斥锁、Windows 开机自动启动开关、`Ctrl+,` / `F9` 一键切换团队服务器或托管本机 `devhub.exe` 单机服务。
 
 ---
 
@@ -190,7 +192,36 @@ docker run -d \
 
 ---
 
-### 4. 配置文件说明（`config.json`）
+### 4. Windows 桌面客户端（`devhub-client.exe`）
+
+`windows-client/` 是独立维护的纯 Rust Windows 客户端包（不增加主服务端体积或 Docker 镜像依赖），支持两种运行模式：
+
+1. **连接团队服务器模式（HTTPS）**：输入内网/远程 DevHub 地址（支持反向代理子路径如 `https://devhub.company.local/devhub`），首次连接自动固定服务器 TLS 证书的 **SHA-256 指纹（TOFU）**，无需向 Windows 信任根证书存储导入自签名证书，也不会弹出浏览器证书警告；若服务器证书意外更换则主动阻断并提示核验。
+2. **本机单机服务模式**：将 `devhub-client.exe` 与 `devhub.exe`（及静态文件）放在同一目录，在客户端设置页切换到「本机单机服务」即可一键无黑框拉起与停止本机 DevHub 服务，退出客户端时自动安全关闭托管进程。
+
+核心安全与桌面特性：
+
+- 仅监听 `127.0.0.1` 随机空闲端口，校验 `Host` 头防御 DNS Rebinding，客户端控制接口（`/__client/api/*`）强制校验会话随机 CSRF Token（`X-DevHub-Client-Token`）。
+- 原生 Win32 系统托盘图标（双击打开工作台，右键切换服务器、设置 Windows 开机自启或退出）与单实例互斥锁；工作台内按 `Ctrl+,` / `F9` 或点击右下角 `⚙ 客户端设置` 随时返回配置页。
+- 支持命令行参数：`--server <URL>`、`--local`、`--local-port <PORT>`、`--launcher`、`--probe <URL>`（跨平台命令行探测服务器健康与 TLS 指纹）、`--no-tray`。
+
+#### 4.1 在 Windows 本地构建
+
+```powershell
+# 仅构建桌面客户端 -> dist\windows\devhub-client.exe
+.\windows-client\build-windows.ps1
+
+# 同时打包本机服务端 + 静态资源（便携绿色单机包）-> dist\windows\
+.\windows-client\build-windows.ps1 -BundleServer
+```
+
+#### 4.2 通过 GitHub Actions 自动构建下载
+
+仓库内置 [`.github/workflows/windows-client.yml`](.github/workflows/windows-client.yml)，每次推送至 `main` 或在 GitHub Actions 页面手动触发 `workflow_dispatch`，会自动在 `windows-latest` 运行格式化检查、Clippy、全部测试，并产出可直接下载解压使用的 `DevHub-Windows-x64.zip`（包含 `devhub-client.exe`、`devhub.exe` 与前端静态资源）。
+
+---
+
+### 5. 配置文件说明（`config.json`）
 
 ```json
 {
@@ -230,18 +261,21 @@ docker run -d \
 
 ---
 
-### 5. 开发与校验命令
+### 6. 开发与校验命令
 
 ```bash
-# Rust 格式化、静态检查与全量集成测试（含 Node WebCrypto 互通与 Python 旧库兼容性测试）
+# 服务端 Rust 格式化、静态检查与全量集成测试（含 Node WebCrypto 互通与 Python 旧库兼容性测试）
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 
-# 构建发布版单二进制
+# Windows 桌面客户端格式化、静态检查与端到端测试
+(cd windows-client && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test)
+
+# 构建发布版服务端单二进制
 cargo build --release
 
-# 前端页面逻辑测试
+# 前端页面逻辑测试（含移动端响应与模块树交互）
 node test_frontend.cjs
 ```
 
@@ -272,6 +306,8 @@ Key features:
   - SQLite **WAL concurrency mode** + 16 MiB page cache + 64 MiB `mmap_size` + RAII connection pool + composite indexes + periodic background maintenance (expired token/challenge purge, `PRAGMA optimize`, passive WAL checkpoint), with all read/write routes and batched weekly exports offloaded via `spawn_blocking` and clean `SIGINT`/`SIGTERM` graceful shutdown flushing WAL via `PRAGMA wal_checkpoint(TRUNCATE)`.
   - Memory-resident pre-rendered static asset cache, pre-computed SPKI public key & OOXML stylesheet caches, strong `ETag` / `304 Not Modified` revalidation, transparent `gzip` / `br` HTTP compression, read-only `GET /healthz` probe, and Thin-LTO + symbol-stripped release builds.
   - Non-disruptive 30s background polling via `/api/notifications`, header workspace refresh button, accessible password visibility toggles and live password-strength checklist, live character counters on length-limited fields, local `sessionStorage` draft auto-save with one-click clear for weekly reports and new bugs (cleared on logout), 150ms search debounce, `/` shortcut to focus search, `Ctrl+Enter`/`Cmd+Enter` modal form submission, and accessible modal focus restoration.
+- **Mobile-First Responsive Experience**: Tailored layouts for tablets and phones (`≤ 760px` / `≤ 540px`) with `viewport-fit=cover` safe-area support, a slide-out off-canvas navigation drawer in the header, single-row horizontally swipeable defect status tabs, collapsible mobile quick-add bar (`⚡ 极速录入条`), full-width 3-column severity checkboxes, adaptive module-tree indentation, and `16px` inputs to prevent iOS Safari zoom.
+- **Pure-Rust Windows Desktop Client (`windows-client/`)**: Standalone lightweight `devhub-client.exe` (zero Electron overhead) combining a loopback TLS-terminating gateway (`127.0.0.1`, W3C Secure Context so Web Crypto works natively) with a dedicated frameless Edge/Chrome `--app` window: enforces **TLS 1.2+ with SHA-256 TOFU certificate pinning** (eliminating browser self-signed certificate warnings while alerting on unexpected certificate changes), native Win32 system tray icon & context menu, single-instance mutex, Windows HKCU autostart toggle, `Ctrl+,` / `F9` quick server switcher, and optional local `devhub.exe` server management.
 
 ---
 
@@ -416,7 +452,36 @@ Set `base_url` in `config.json` to either a full public URL (`"https://example.c
 
 ---
 
-### 4. Configuration Reference (`config.json`)
+### 4. Windows Desktop Client (`devhub-client.exe`)
+
+`windows-client/` is an isolated pure-Rust Windows desktop client crate (keeping the main server binary and Docker image untouched) supporting two modes:
+
+1. **Team / Remote HTTPS Server Mode**: Connect to any intranet or remote DevHub HTTPS server (including reverse-proxy subpaths like `https://devhub.company.local/devhub`). On first connection, the client records and pins the server's **SHA-256 TLS certificate fingerprint (TOFU)**—removing red browser warnings for intranet self-signed certs while blocking unexpected certificate changes until explicitly approved.
+2. **Managed Local Server Mode**: Place `devhub-client.exe` alongside `devhub.exe` (and static assets) to launch, health-probe, and cleanly stop a local DevHub instance directly from the client launcher without console popups.
+
+Security & native desktop highlights:
+
+- Binds strictly to an ephemeral `127.0.0.1` loopback port, enforces `Host` header validation against DNS-rebinding attacks, and guards all mutating `/__client/api/*` endpoints with a per-session random CSRF token (`X-DevHub-Client-Token`).
+- Native Win32 system tray icon (double-click to open DevHub; right-click for settings, Windows startup toggle, or quit), single-instance mutex, and in-app `Ctrl+,` / `F9` shortcut to jump back to `/__client/`.
+- CLI flags: `--server <URL>`, `--local`, `--local-port <PORT>`, `--launcher`, `--probe <URL>` (cross-platform JSON health & TLS SHA-256 fingerprint probe), and `--no-tray`.
+
+#### 4.1 Build Locally on Windows
+
+```powershell
+# Build desktop client only -> dist\windows\devhub-client.exe
+.\windows-client\build-windows.ps1
+
+# Build portable bundle (devhub-client.exe + devhub.exe + static assets) -> dist\windows\
+.\windows-client\build-windows.ps1 -BundleServer
+```
+
+#### 4.2 Automated Windows CI Builds
+
+[`.github/workflows/windows-client.yml`](.github/workflows/windows-client.yml) runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` on `windows-latest` for both the server and desktop client, then uploads a ready-to-run `DevHub-Windows-x64.zip` artifact.
+
+---
+
+### 5. Configuration Reference (`config.json`)
 
 | Key | Description |
 | :--- | :--- |
@@ -432,17 +497,20 @@ Set `base_url` in `config.json` to either a full public URL (`"https://example.c
 
 ---
 
-### 5. Development & Verification
+### 6. Development & Verification
 
 ```bash
-# Rust formatting, clippy lints, and full integration test suite (including WebCrypto & Python DB interop)
+# Server formatting, clippy lints, and full integration test suite (including WebCrypto & Python DB interop)
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 
-# Build optimized standalone binary
+# Windows desktop client formatting, clippy lints, and E2E tests
+(cd windows-client && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test)
+
+# Build optimized standalone server binary
 cargo build --release
 
-# Frontend logic tests
+# Frontend logic tests (including mobile layout & module tree interactions)
 node test_frontend.cjs
 ```

@@ -801,5 +801,24 @@ console.log('PASS: dropdown multiselect/search, X-only modal dismissal, weekly d
   assert.equal(importReq.body.mode,'replace');
   assert(importReq.body.yaml.includes('发票管理'));
   assert(get('toast').textContent.includes('新增 2'));
-  console.log('PASS: Wave 5 UX (top-level global project switcher, 3-checkbox direct severity, hierarchical module dropdowns, tree CRUD, and YAML import/export).');
+
+  // Mobile responsiveness: off-canvas phone drawer, collapsible quick-add bar, safe-area viewport, and responsive module depth
+  assert(html.includes('viewport-fit=cover'));
+  assert(html.includes('id="mobileMenuToggle"'));
+  assert(html.includes('id="bugQuickToggle"'));
+  assert(html.includes('@media(max-width:540px)'));
+  assert(html.includes('var(--mod-depth,0)*12px'));
+  vm.runInContext("toggleSidebar(true)",context);
+  assert.equal(get('mobileMenuToggle')['aria-expanded'],'false');
+  vm.runInContext("$('mobileMenuToggle').onclick()",context);
+  assert.equal(get('mobileMenuToggle')['aria-expanded'],'true');
+  assert(!context.document.body.classList.values.has('sidebar-collapsed'));
+  get('bugQuickAdd').classList.add('mobile-collapsed');
+  vm.runInContext("$('bugQuickToggle').onclick()",context);
+  assert(!get('bugQuickAdd').classList.values.has('mobile-collapsed'));
+  assert.equal(get('bugQuickToggle')['aria-expanded'],'true');
+  vm.runInContext("$('bugQuickToggle').onclick()",context);
+  assert(get('bugQuickAdd').classList.values.has('mobile-collapsed'));
+  assert.equal(get('bugQuickToggle')['aria-expanded'],'false');
+  console.log('PASS: Wave 5 UX (top-level global project switcher, 3-checkbox direct severity, hierarchical module dropdowns, tree CRUD, YAML import/export, and mobile responsiveness).');
 })().catch(error=>{console.error(error);process.exitCode=1});
