@@ -515,18 +515,15 @@ fn fields(
     };
 
     if title.is_empty()
-        || ((old.is_none() || body.contains_key("title")) && title.chars().count() > 50)
+        || ((old.is_none() || body.contains_key("title")) && title.chars().count() > 100)
     {
         return Err(DefectError::BadRequest(
-            "缺陷标题必填且不能超过50字".to_string(),
+            "缺陷标题必填且不能超过100字".to_string(),
         ));
     }
-    if description.is_empty()
-        || ((old.is_none() || body.contains_key("description"))
-            && description.chars().count() > 300)
-    {
+    if (old.is_none() || body.contains_key("description")) && description.chars().count() > 2000 {
         return Err(DefectError::BadRequest(
-            "缺陷说明必填且不能超过300字".to_string(),
+            "缺陷说明不能超过2000字".to_string(),
         ));
     }
     if !SEVERITIES.contains(&severity.as_str()) {
@@ -782,8 +779,12 @@ pub fn save(
             } else {
                 old.status.clone()
             };
-            let note = if body.contains_key("resolution") {
+            let transitioning_outcome =
+                status != old.status && matches!(status.as_str(), "待验证" | "已关闭" | "已驳回");
+            let mut note = if body.contains_key("resolution") {
                 val_to_str(body.get("resolution"), "").trim().to_string()
+            } else if transitioning_outcome {
+                String::new()
             } else {
                 old.resolution.trim().to_string()
             };
@@ -791,9 +792,9 @@ pub fn save(
             if !STATUSES.contains(&status.as_str()) {
                 return Err(DefectError::BadRequest("处理状态无效".to_string()));
             }
-            if body.contains_key("resolution") && note.chars().count() > 300 {
+            if body.contains_key("resolution") && note.chars().count() > 1000 {
                 return Err(DefectError::BadRequest(
-                    "修复或验证说明不能超过300字".to_string(),
+                    "修复或验证说明不能超过1000字".to_string(),
                 ));
             }
 
@@ -823,11 +824,15 @@ pub fn save(
                 }
             }
 
-            if status != old.status
-                && matches!(status.as_str(), "待验证" | "已关闭" | "已驳回")
-                && note.is_empty()
-            {
-                return Err(DefectError::BadRequest("请填写修复或验证说明".to_string()));
+            if transitioning_outcome && note.is_empty() {
+                match status.as_str() {
+                    "已驳回" => {
+                        return Err(DefectError::BadRequest("请填写驳回原因说明".to_string()));
+                    }
+                    "待验证" => note = "已修复，提交待验证".to_string(),
+                    "已关闭" => note = "验收通过".to_string(),
+                    _ => {}
+                }
             }
 
             let (project, module, title, description, severity, due) =
@@ -868,7 +873,12 @@ pub fn save(
             } else {
                 "更新缺陷".to_string()
             };
-            (bid, action, note)
+            let event_note = if note.is_empty() && status != old.status && status == "处理中" {
+                "开始处理".to_string()
+            } else {
+                note
+            };
+            (bid, action, event_note)
         }
     };
 

@@ -97,7 +97,7 @@ fn ooxml_escape_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"_x([0-9A-Fa-f]{4})_").expect("valid ooxml regex"))
 }
 
-fn escape_ooxml_cell_text(value: &str) -> String {
+pub(crate) fn escape_ooxml_cell_text(value: &str) -> String {
     let cleaned = clean_text(value);
     ooxml_escape_regex()
         .replace_all(&cleaned, "_x005F_x${1}_")
@@ -240,7 +240,7 @@ pub fn snapshot(
     Ok(reports)
 }
 
-fn write_empty_elem(
+pub(crate) fn write_empty_elem(
     writer: &mut Writer<Vec<u8>>,
     name: &str,
     attrs: &[(&str, &str)],
@@ -254,7 +254,7 @@ fn write_empty_elem(
         .map_err(|e| e.to_string())
 }
 
-fn write_start_elem(
+pub(crate) fn write_start_elem(
     writer: &mut Writer<Vec<u8>>,
     name: &str,
     attrs: &[(&str, &str)],
@@ -268,10 +268,17 @@ fn write_start_elem(
         .map_err(|e| e.to_string())
 }
 
-fn write_end_elem(writer: &mut Writer<Vec<u8>>, name: &str) -> Result<(), String> {
+pub(crate) fn write_end_elem(writer: &mut Writer<Vec<u8>>, name: &str) -> Result<(), String> {
     writer
         .write_event(Event::End(BytesEnd::new(name)))
         .map_err(|e| e.to_string())
+}
+
+pub(crate) fn cached_styles_xml() -> &'static [u8] {
+    static STYLES_XML: OnceLock<Vec<u8>> = OnceLock::new();
+    STYLES_XML
+        .get_or_init(|| build_styles_xml().expect("build static OOXML styles.xml"))
+        .as_slice()
 }
 
 fn build_styles_xml() -> Result<Vec<u8>, String> {
@@ -666,9 +673,7 @@ pub fn build(reports: &[WeeklyReportDetail]) -> Result<Vec<u8>, ExportError> {
 
     write_end_elem(&mut sheet, "worksheet").map_err(ExportError::Internal)?;
     let sheet_xml = sheet.into_inner();
-    static STYLES_XML: OnceLock<Vec<u8>> = OnceLock::new();
-    let styles_xml =
-        STYLES_XML.get_or_init(|| build_styles_xml().expect("build static OOXML styles.xml"));
+    let styles_xml = cached_styles_xml();
 
     let workbook_xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
@@ -713,7 +718,7 @@ pub fn build(reports: &[WeeklyReportDetail]) -> Result<Vec<u8>, ExportError> {
             ("_rels/.rels", root_rels.as_bytes()),
             ("xl/workbook.xml", workbook_xml.as_bytes()),
             ("xl/_rels/workbook.xml.rels", workbook_rels.as_bytes()),
-            ("xl/styles.xml", styles_xml.as_slice()),
+            ("xl/styles.xml", styles_xml),
             ("xl/worksheets/sheet1.xml", &sheet_xml),
         ];
 

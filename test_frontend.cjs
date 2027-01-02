@@ -556,7 +556,7 @@ console.log('PASS: dropdown multiselect/search, X-only modal dismissal, weekly d
   assert.equal(vm.runInContext("readDraft('bug.new')",context),null);
   assert.equal(get('bugTitleInput').value,'');
   assert.equal(get('bugDescription').value,'');
-  assert.equal(get('bugDescriptionCounter').textContent,'0 / 300');
+  assert.equal(get('bugDescriptionCounter').textContent,'0 / 2000');
 
   // Ctrl+Enter / Cmd+Enter submits open modal form
   let shortcutSubmitted=false;
@@ -585,4 +585,107 @@ console.log('PASS: dropdown multiselect/search, X-only modal dismissal, weekly d
   assert.equal(get('modal').style.display,'none');
   assert.equal(triggerRestored,true);
   console.log('PASS: Wave 3 UX (live password checklist, char counters, clear-draft buttons, Ctrl+Enter submit, workspace refresh button, and modal focus restore).');
+
+  // Wave 4 UX: spreadsheet-style defect quick-add, status/mine pill tabs, dev chips, save-and-continue, 1-click pass without double confirm, deep link, and defect Excel export
+  vm.runInContext(`
+    state.user={id:5,name:'测试人员',role:'test',roles:['test']};
+    state.bug_projects=[{id:1,name:'项目甲'},{id:2,name:'项目乙'}];
+    state.bug_modules=[{id:11,project_id:1,name:'账号模块'}];
+    state.bug_users=[{id:2,name:'张三',role:'dev',roles:['dev']},{id:4,name:'李四',role:'dev',roles:['dev']},{id:5,name:'测试人员',role:'test',roles:['test']}];
+    state.bugs=[
+      {id:10,project_id:1,module_id:11,title:'活跃缺陷',description:'',severity:'严重',status:'待验证',resolution:'已修复，提交待验证',due_date:null,image_count:2,created_by:5,created_at:'2026-10-26T10:00:00',updated_at:'2026-10-26T11:00:00',assignees:[{id:2,name:'张三',role:'研发人员',assignment_role:'developer'},{id:5,name:'测试人员',role:'测试人员',assignment_role:'tester'}],can_edit:true,can_process:true,can_develop:false,can_close:true,can_delete:false},
+      {id:11,project_id:2,module_id:null,title:'历史关闭缺陷',description:'已关说明',severity:'一般',status:'已关闭',resolution:'验收通过',due_date:null,image_count:0,created_by:1,created_at:'2026-10-25T10:00:00',updated_at:'2026-10-25T12:00:00',assignees:[{id:4,name:'李四',role:'研发人员',assignment_role:'developer'}],can_edit:false,can_process:false,can_develop:false,can_close:true,can_delete:false}
+    ];
+    bugStatusTab='open';bugMineOnly=false;
+    renderBugs();
+  `,context);
+  // Default '未关闭' tab hides closed bugs, renders counts, latest resolution, clickable title, image pill, and copy button
+  assert(get('bugRows').innerHTML.includes('活跃缺陷'));
+  assert(!get('bugRows').innerHTML.includes('历史关闭缺陷'));
+  assert(get('bugRows').innerHTML.includes('已修复，提交待验证'));
+  assert(get('bugRows').innerHTML.includes('previewBugListImages(10)'));
+  assert(get('bugRows').innerHTML.includes('copyBugLink(10)'));
+  assert(get('bugStatusTabs').innerHTML.includes('未关闭'));
+  assert(get('bugStatusTabs').innerHTML.includes('已关闭'));
+  // Switching to '' ('全部') shows closed bugs; mine toggle filters to user-related bugs
+  vm.runInContext("setBugStatusTab('')",context);
+  assert(get('bugRows').innerHTML.includes('历史关闭缺陷'));
+  vm.runInContext('toggleBugMineOnly()',context);
+  assert(get('bugRows').innerHTML.includes('活跃缺陷'));
+  assert(!get('bugRows').innerHTML.includes('历史关闭缺陷'));
+  vm.runInContext('resetBugFilters()',context);
+  assert.equal(vm.runInContext('bugStatusTab',context),'open');
+  assert.equal(vm.runInContext('bugMineOnly',context),false);
+
+  // Inline quick-add submits with empty description, persists last selection, and keeps modal closed
+  let quickReq=null;
+  context.fetch=async(url,options)=>{quickReq={url,body:JSON.parse(options.body)};return {ok:true,json:async()=>({ok:true,id:12})}};
+  vm.runInContext("load=async()=>{};$('bugQuickProject').value='1';$('bugQuickModule').value='11';$('bugQuickTitle').value='按钮错位';$('bugQuickDev').value='2';$('bugQuickSeverity').value='严重';",context);
+  await vm.runInContext('submitQuickBug()',context);
+  assert.equal(quickReq.url,'/api/bugs');
+  assert.equal(quickReq.body.title,'按钮错位');
+  assert.equal(quickReq.body.description,'');
+  assert.deepEqual(quickReq.body.developers,['2']);
+  assert.equal(get('bugQuickTitle').value,'');
+  assert.equal(get('toast').textContent,'缺陷已快速录入');
+
+  // New bug modal remembers last project/module/dev, shows dev chips + drag-drop zone + save-and-continue
+  vm.runInContext('openBugForm(null,false)',context);
+  assert(get('modalbody').innerHTML.includes('bug-dev-chip'));
+  assert(get('modalbody').innerHTML.includes('value="2" checked'));
+  assert(get('modalbody').innerHTML.includes('id="bugImageDropzone"'));
+  assert(!get('saveAndContinueBug').classList.values.has('hide'));
+  let contReq=null;
+  context.fetch=async(url,options)=>{contReq={url,body:JSON.parse(options.body)};return {ok:true,json:async()=>({ok:true,id:13})}};
+  const contForm=element();
+  contForm.data={project_id:'1',module_id:'11',title:'连续录入测试',description:'',severity:'一般',due_date:'',developers:['2']};
+  contForm.reportValidity=()=>true;
+  context.contForm=contForm;
+  vm.runInContext("$('taskForm').data=contForm.data;$('taskForm').reportValidity=()=>true;",context);
+  await vm.runInContext('$("saveAndContinueBug").onclick()',context);
+  assert.equal(contReq.url,'/api/bugs');
+  assert.equal(contReq.body.title,'连续录入测试');
+  assert.equal(get('modal').style.display,'grid'); // Stays open for continuous creation!
+  assert.equal(get('toast').textContent,'缺陷已保存，可继续新建');
+
+  // 1-click verification pass submits directly without double confirmation, while reject requires reason
+  let verifyReq=null;
+  context.fetch=async(url,options)=>{verifyReq={url,body:JSON.parse(options.body)};return {ok:true,json:async()=>({ok:true,id:10})}};
+  vm.runInContext("openBugForm(state.bugs[0],true);$('bugResolution').value='';",context);
+  assert(get('modalbody').innerHTML.includes("quickBugTransition(10,'已关闭')"));
+  assert(get('modalbody').innerHTML.includes('bug-phrase-chip'));
+  await vm.runInContext("quickBugTransition(10,'已驳回')",context);
+  assert.equal(verifyReq,null);
+  assert.equal(get('bugError').textContent,'请填写驳回原因说明');
+  await vm.runInContext("quickBugTransition(10,'已关闭')",context);
+  assert.equal(verifyReq.url,'/api/bugs/10');
+  assert.equal(verifyReq.body.status,'已关闭');
+  assert.equal(get('modal').style.display,'none');
+  assert.equal(get('toast').textContent,'已验收通过并关闭');
+
+  // Deep link #bugs/10 routes to bugs view and fetches /api/bugs/10
+  let deepLinkUrl=null;
+  context.fetch=async url=>{deepLinkUrl=url;return {ok:true,json:async()=>vm.runInContext('state.bugs[0]',context)}};
+  context.location.hash='#bugs/10';
+  vm.runInContext("lastOpenedBugRoute='';syncView()",context);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(get('pageTitle').textContent,'缺陷管理');
+  assert.equal(deepLinkUrl,'/api/bugs/10');
+
+  // Authenticated defect Excel export downloads .xlsx and handles 401 expiry
+  let bugExportReq=null,bugDownloaded=false;
+  context.URL={createObjectURL(blob){assert.equal(blob,'bugs-xlsx');return 'blob:bugs'},revokeObjectURL(){}};
+  context.document.createElement=()=>({click(){bugDownloaded=true},remove(){}});
+  context.document.body.appendChild=()=>{};
+  context.fetch=async(url,options)=>{bugExportReq={url,options};return {ok:true,blob:async()=>'bugs-xlsx'}};
+  vm.runInContext("expiredPrompt=false;authToken='bug-tok';bugExporting=false;bugStatusTab='open';",context);
+  await vm.runInContext('exportBugs()',context);
+  assert.equal(bugExportReq.url,'/api/bugs/export');
+  assert.equal(bugExportReq.options.headers.Authorization,'Bearer bug-tok');
+  assert.deepEqual(JSON.parse(bugExportReq.options.body),{bug_ids:[10]});
+  assert(bugDownloaded);
+  context.fetch=async()=>({ok:false,status:401,json:async()=>({error:'请先登录'})});
+  await vm.runInContext('exportBugs()',context);
+  assert.equal(get('sessionExpired').style.display,'grid');
+  console.log('PASS: Wave 4 defect UX (default open tab, mine toggle, inline quick-add, dev chips, save-and-continue, 1-click pass without double confirm, #bugs/:id deep link, and defect Excel export).');
 })().catch(error=>{console.error(error);process.exitCode=1});

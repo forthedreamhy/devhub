@@ -1523,3 +1523,284 @@ fn legacy_schema_upgrade_preserves_records_idempotently() {
         vec![(2, "开发人".to_string()), (3, "验收人".to_string())]
     );
 }
+
+#[tokio::test]
+async fn defects_relaxed_rules_and_xlsx_export() {
+    let app = TestApp::seeded().await;
+    let dev1 = app.login_ok("zhangsan", "Member123!").await;
+    let tester = app.login_ok("zhaoliu", "Member123!").await;
+
+    let (_, proj) = app
+        .post(
+            "/api/projects",
+            Some(&app.admin_token),
+            json!({ "name": "极速提单项目" }),
+        )
+        .await;
+    let pid = proj["id"].as_i64().unwrap();
+
+    // 1. Creating a bug with empty/omitted description & 100-char title succeeds; 101-char title / 2001-char description rejected
+    let title_100 = "标".repeat(100);
+    let (st, created_quick) = app
+        .post(
+            "/api/bugs",
+            Some(&tester),
+            json!({
+                "project_id": pid,
+                "title": title_100,
+                "developers": [app.dev1_id]
+            }),
+        )
+        .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "quick bug without description failed: {created_quick}"
+    );
+    let bug1_id = created_quick["id"].as_i64().unwrap();
+    let (_, bug1_detail) = app
+        .get(&format!("/api/bugs/{bug1_id}"), Some(&tester))
+        .await;
+    assert_eq!(bug1_detail["description"], "");
+
+    // Over-length title (101) and description (2001) return 400
+    assert_eq!(
+        app.post(
+            "/api/bugs",
+            Some(&tester),
+            json!({
+                "project_id": pid,
+                "title": "超".repeat(101),
+                "developers": [app.dev1_id]
+            }),
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        app.post(
+            "/api/bugs",
+            Some(&tester),
+            json!({
+                "project_id": pid,
+                "title": "合法标题",
+                "description": "说".repeat(2001),
+                "developers": [app.dev1_id]
+            }),
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+
+    // 2. Long description (2000 chars, formula-like prefix, _x000D_ literal, >18 lines) succeeds
+    let mut long_desc = String::from("=HYPERLINK(\"http://evil\") _x000D_\n");
+    for i in 1..=25 {
+        long_desc.push_str(&format!("复现步骤第{i}行：点击按钮查看页面表现\n"));
+    }
+    assert!(long_desc.chars().count() <= 2000);
+    let (st, created_long) = app
+        .post(
+            "/api/bugs",
+            Some(&tester),
+            json!({
+                "project_id": pid,
+                "title": "=SUM(A1:A2) 导出安全测试",
+                "description": long_desc,
+                "severity": "严重",
+                "developers": [app.dev1_id]
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "long bug create failed: {created_long}");
+    let bug2_id = created_long["id"].as_i64().unwrap();
+
+    // 3. Transition 待处理 -> 待验证 without resolution auto-fills default note
+    let (st, _) = app
+        .post(
+            &format!("/api/bugs/{bug1_id}"),
+            Some(&dev1),
+            json!({ "status": "待验证" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, after_fix) = app
+        .get(&format!("/api/bugs/{bug1_id}"), Some(&tester))
+        .await;
+    assert_eq!(after_fix["status"], "待验证");
+    assert_eq!(after_fix["resolution"], "已修复，提交待验证");
+
+    // 4. Rejecting WITHOUT fresh resolution fails even though old.resolution is non-empty!
+    let (st, rej_err) = app
+        .post(
+            &format!("/api/bugs/{bug1_id}"),
+            Some(&tester),
+            json!({ "status": "已驳回" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(rej_err["error"].as_str().unwrap().contains("驳回"));
+
+    // Rejecting WITH explicit reason succeeds
+    assert_eq!(
+        app.post(
+            &format!("/api/bugs/{bug1_id}"),
+            Some(&tester),
+            json!({ "status": "已驳回", "resolution": "边界场景仍复现" }),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+
+    // Creator reopens rejected bug back to 待处理 before developer re-fixes
+    assert_eq!(
+        app.post(
+            &format!("/api/bugs/{bug1_id}"),
+            Some(&tester),
+            json!({ "status": "待处理", "resolution": "重新打开处理" }),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+
+    // Resolution > 1000 chars rejected
+    assert_eq!(
+        app.post(
+            &format!("/api/bugs/{bug1_id}"),
+            Some(&dev1),
+            json!({ "status": "待验证", "resolution": "修".repeat(1001) }),
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+
+    // Re-fix & verify pass WITHOUT resolution auto-fills "验收通过"
+    assert_eq!(
+        app.post(
+            &format!("/api/bugs/{bug1_id}"),
+            Some(&dev1),
+            json!({ "status": "待验证", "resolution": "" }),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        app.post(
+            &format!("/api/bugs/{bug1_id}"),
+            Some(&tester),
+            json!({ "status": "已关闭", "resolution": "" }),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let (_, after_pass) = app
+        .get(&format!("/api/bugs/{bug1_id}"), Some(&tester))
+        .await;
+    assert_eq!(after_pass["status"], "已关闭");
+    assert_eq!(after_pass["resolution"], "验收通过");
+
+    // 5. Pure-Rust defect .xlsx export: unauthenticated -> 401, empty -> 400, valid -> 200 valid OOXML
+    let (unauth_st, _, _) = app
+        .send(Method::POST, "/api/bugs/export", None, Some(json!({})))
+        .await;
+    assert_eq!(unauth_st, StatusCode::UNAUTHORIZED);
+
+    let (empty_st, empty_json) = app
+        .post("/api/bugs/export", Some(&tester), json!({ "bug_ids": [] }))
+        .await;
+    assert_eq!(empty_st, StatusCode::BAD_REQUEST);
+    assert!(empty_json["error"].as_str().unwrap().contains("没有可导出"));
+
+    let (exp_st, exp_headers, exp_bytes) = app
+        .send(
+            Method::POST,
+            "/api/bugs/export",
+            Some(&tester),
+            Some(json!({ "bug_ids": [bug1_id, bug2_id] })),
+        )
+        .await;
+    assert_eq!(exp_st, StatusCode::OK);
+    assert_eq!(
+        exp_headers
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    );
+    assert_eq!(
+        exp_headers
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+
+    let mut archive = ZipArchive::new(Cursor::new(exp_bytes)).expect("valid xlsx zip");
+    let mut wb_xml = String::new();
+    archive
+        .by_name("xl/workbook.xml")
+        .unwrap()
+        .read_to_string(&mut wb_xml)
+        .unwrap();
+    assert!(wb_xml.contains("缺陷列表"));
+    assert!(wb_xml.contains("_xlnm.Print_Area"));
+
+    let mut sheet_xml = String::new();
+    archive
+        .by_name("xl/worksheets/sheet1.xml")
+        .unwrap()
+        .read_to_string(&mut sheet_xml)
+        .unwrap();
+    assert!(sheet_xml.contains("t=\"inlineStr\""));
+    assert!(sheet_xml.contains("_x005F_x000D_"));
+    assert!(sheet_xml.contains("=SUM(A1:A2) 导出安全测试"));
+    assert!(sheet_xml.contains("验收通过"));
+    assert!(sheet_xml.contains("（续）"));
+
+    // Verify every row height <= 409pt and no formula <f> element is emitted
+    let mut reader = Reader::from_str(&sheet_xml);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                assert_ne!(name, "f", "must never emit formula element");
+                if name == "row" {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref() == b"ht" {
+                            let ht: f64 =
+                                std::str::from_utf8(&attr.value).unwrap().parse().unwrap();
+                            assert!(ht <= 409.0, "row height exceeded 409pt: {ht}");
+                        }
+                    }
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => panic!("invalid sheet1.xml: {e}"),
+            _ => {}
+        }
+    }
+
+    // Filter-based export: status="open" excludes closed bug1 and keeps open bug2
+    let (open_st, _, open_bytes) = app
+        .send(
+            Method::POST,
+            "/api/bugs/export",
+            Some(&dev1),
+            Some(json!({ "status": "open", "mine": true })),
+        )
+        .await;
+    assert_eq!(open_st, StatusCode::OK);
+    let mut open_zip = ZipArchive::new(Cursor::new(open_bytes)).unwrap();
+    let mut open_sheet = String::new();
+    open_zip
+        .by_name("xl/worksheets/sheet1.xml")
+        .unwrap()
+        .read_to_string(&mut open_sheet)
+        .unwrap();
+    assert!(open_sheet.contains(&format!("BUG-{bug2_id:04}")));
+    assert!(!open_sheet.contains(&format!("BUG-{bug1_id:04}")));
+}

@@ -5,6 +5,7 @@
 
 pub mod auth;
 pub mod availability;
+pub mod bug_export;
 pub mod cert;
 pub mod config;
 pub mod crypto;
